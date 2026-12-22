@@ -1,0 +1,19 @@
+{
+  "sources": [
+    {
+      "region": "上海",
+      "isp": "移动",
+      "url": "https://example.org/iptv/shanghai/mobile/live.m3u"
+    },
+    {
+      "region": "上海",
+      "isp": "移动",
+      "url": "https://example.org/iptv/shanghai/mobile/multicast.txt"
+    },
+    {
+      "region": "江苏",
+      "isp": "电信",
+      "url": "https://example.org/iptv/jiangsu/telecom/channels.m3u"
+    }
+  ]
+}
