@@ -449,6 +449,10 @@ public class LiveChannel implements Serializable {
      * sourceIndex > 0 说明手动切过线路或已自动换源，按 URL 重新定位，避免"▶"标错行、换源重复/跳过线路。
      */
     private int remapIndex(List<String> oldUrls, List<String> newUrls) {
+        if (explicitPlaying != null) {
+            if (!explicitPlaying) return 0;
+            return Math.max(0, newUrls.indexOf(getCurrentSourceUrl()));
+        }
         String playingKey = sPlayingKey;
         if (playingKey != null) {
             if (!playingKey.equals(getKey())) return 0;
@@ -533,6 +537,8 @@ public class LiveChannel implements Serializable {
     /** 按下标序列由旧列表生成新的 urls/speeds 并整体替换（写时复制；URL 集合不变，urlSet 无需调整） */
     private void applyOrder(List<String> urls, List<Double> sp, List<Integer> order) {
         if (urls == null || order.size() != urls.size()) return;
+        int pin = pinned == null ? -1 : urls.indexOf(pinned);
+        if (pin >= 0 && order.remove(Integer.valueOf(pin))) order.add(0, pin);
         boolean hasSpeeds = sp != null && sp.size() == urls.size();
         List<String> newUrls = new ArrayList<>(urls.size());
         List<Double> newSpeeds = hasSpeeds ? new ArrayList<>(urls.size()) : null;
@@ -647,4 +653,55 @@ public class LiveChannel implements Serializable {
                 ", bestSpeed=" + bestSpeed +
                 '}';
     }
+    public synchronized LiveChannel displayCopy() {
+        LiveChannel c = new LiveChannel(channelName, groupName);
+        c.id = id;
+        c.channelNum = channelNum;
+        c.sourceIndex = sourceIndex;
+        c.epgId = epgId;
+        c.logoUrl = logoUrl;
+        c.lastSpeedTestTime = lastSpeedTestTime;
+        c.bestSpeed = bestSpeed;
+        c.favorite = favorite;
+        c.blacklisted = blacklisted;
+        c.sortWeight = sortWeight;
+        c.sourceOrigin = sourceOrigin;
+        c.lastPlayTime = lastPlayTime;
+        c.bestResolution = bestResolution;
+        c.bestQualityScore = bestQualityScore;
+        c.setSourceUrls(new ArrayList<>(sourceUrls));
+        c.setSpeeds(speeds == null ? new ArrayList<>() : new ArrayList<>(speeds));
+        return c;
+    }
+
+    @Ignore private transient Boolean explicitPlaying;
+    @Ignore private transient String pinned;
+    public void markPlaying(boolean value) { explicitPlaying = value; }
+    public boolean selectSource(String url) { return syncSourceIndexTo(url); }
+    public String pinnedSource() { return pinned; }
+    public synchronized void pinUrl(String url) {
+        if (!sourceUrls.contains(url)) return;
+        pinned = url;
+        moveSourceToTop(url);
+        syncSourceIndexTo(url);
+    }
+    public synchronized void updateSourceSpeed(String url, double speed) {
+        int i = sourceUrls.indexOf(url);
+        if (i < 0) return;
+        List<Double> copy = speeds == null ? new ArrayList<>() : new ArrayList<>(speeds);
+        while (copy.size() < sourceUrls.size()) copy.add(0.0);
+        copy.set(i, speed);
+        speeds = copy;
+    }
+    public synchronized void sortSourcesByMetrics(List<Integer> scores, List<Boolean> verified) {
+        int n = sourceUrls.size();
+        if (verified == null || verified.size() != n || (scores != null && scores.size() != n)) return;
+        applyOrder(sourceUrls, speeds, sortedIndices(n, (a,b) -> {
+            int tier = Boolean.compare(Boolean.TRUE.equals(verified.get(b)), Boolean.TRUE.equals(verified.get(a)));
+            if (tier != 0) return tier;
+            return scores != null ? Integer.compare(scoreAt(scores,b),scoreAt(scores,a))
+                    : Double.compare(speedAt(speeds,b),speedAt(speeds,a));
+        }));
+    }
+
 }

@@ -333,4 +333,20 @@ public class HawkConfig {
 
     /** 默认更新间隔（小时） */
     public static final int DEFAULT_UPDATE_INTERVAL = 12;
+    public static final String IPTV_API_URL = "iptv_api_url";
+    public static final String IPTV_SOURCE_FORMAT = "iptv_source_format";
+    public static final String SPEED_TEST_REMIND = "speed_test_remind";
+    public static final String SPEED_TEST_BACKGROUND = "speed_test_background";
+    public static final String SPEED_TEST_DATA_SIZE = "speed_test_data_size";
+    public static final String PLAYBACK_FEEDBACK = "playback_quality_feedback";
+    public static final String SPEED_TEST_MAX_LATENCY = "speed_test_max_latency";
+    public static final int DEFAULT_SPEED_TEST_MAX_LATENCY = 200;
+    public static final String LIVE_CHANNEL_SWITCH_MODE = "live_channel_switch_mode";
+    public static final String NATIVE_MULTICAST = LIVE_MULTICAST_DIRECT;
+    public static final String UDPXY_BASE = LIVE_UDPXY;
+    public static final String LIVE_FAVORITE_KEYS = "live_favorite_keys";
+    public static final String LIVE_BLACKLIST_KEYS = "live_blacklist_keys";
+    public static final String FAVORITE_GROUP_NAME = "★ 收藏";
+    public static final String DEFAULT_IPTV_API_URL = "https://live.fanmingming.com";
+    public static final String LIVE_STALL_RECOVERY = "live_stall_recovery";
 }

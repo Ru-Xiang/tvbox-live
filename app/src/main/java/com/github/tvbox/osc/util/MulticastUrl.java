@@ -35,7 +35,7 @@ public final class MulticastUrl {
     public static void reload() {
         try {
             udpxyBase = normalizeBase(Hawk.get(HawkConfig.LIVE_UDPXY, ""));
-            direct = Hawk.get(HawkConfig.LIVE_MULTICAST_DIRECT, false);
+            direct = Hawk.get(HawkConfig.LIVE_MULTICAST_DIRECT, true);
         } catch (Throwable t) {
             udpxyBase = null;
             direct = false;
@@ -63,7 +63,8 @@ public final class MulticastUrl {
     public static boolean isMulticast(@Nullable String url) {
         if (url == null) return false;
         String u = url.trim();
-        return u.regionMatches(true, 0, "rtp://", 0, 6) || u.regionMatches(true, 0, "udp://", 0, 6);
+        return u.regionMatches(true, 0, "rtp://", 0, 6) || u.regionMatches(true, 0, "udp://", 0, 6)
+                || u.regionMatches(true, 0, "igmp://", 0, 7);
     }
 
     /** 组播线路在当前设置下能否播放（有代理或开了直连） */
@@ -133,7 +134,7 @@ public final class MulticastUrl {
      * 必须先截断再找 '@'：标签和请求头里也可能出现 '@'
      */
     private static String cutSuffix(String url) {
-        String rest = url.trim().substring(6);
+        String rest = url.trim().substring(url.trim().indexOf("://") + 3);
         int cut = rest.length();
         for (char c : new char[]{'/', '?', '#', '$', '|'}) {
             int i = rest.indexOf(c);

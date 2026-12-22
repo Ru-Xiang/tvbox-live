@@ -31,6 +31,9 @@ import com.github.tvbox.osc.util.ActivityCallbacks;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LineQuality;
 import com.orhanobut.hawk.Hawk;
+import com.github.tvbox.osc.discovery.*;
+import androidx.work.WorkManager;
+import androidx.work.WorkInfo;
 
 import org.greenrobot.eventbus.EventBus;
 import org.greenrobot.eventbus.Subscribe;
@@ -121,6 +124,10 @@ public class LiveSettingsActivity extends AppCompatActivity {
     private CheckBox cbAudioPassthrough;
     private CheckBox cbFfmpegAudio;
     private Button btnUdpxy;
+    private EditText feeds, region, isp, regionalIndex;
+    private CheckBox regionalEnabled, regionalAuto;
+    private CheckBox sap, retry, merge, daily, autoNetwork;
+    private CheckBox playbackFeedback, stallRecovery;
     private CheckBox cbMulticastDirect;
 
     // ============ 系统 ============
@@ -169,6 +176,95 @@ public class LiveSettingsActivity extends AppCompatActivity {
     }
 
     private void initViews() {
+        playbackFeedback = findViewById(R.id.cb_playback_feedback);
+        stallRecovery = findViewById(R.id.cb_stall_recovery);
+        region = findViewById(R.id.iptv_region);
+        isp = findViewById(R.id.iptv_isp);
+        autoNetwork = findViewById(R.id.iptv_auto_network);
+        TextView networkStatus = findViewById(R.id.iptv_network_status);
+        android.view.View refresh = findViewById(R.id.iptv_refresh_network);
+        NetworkDefaults.status().observe(this, value -> {
+            networkStatus.setText(value);
+            if (!Hawk.contains(NetworkDiagnosis.REPORT)) {
+                TextView diagnosis = findViewById(R.id.multicast_report);
+                diagnosis.setText("可运行一键诊断检查当前网络");
+            }
+        });
+        autoNetwork.setOnCheckedChangeListener((button, auto) -> {
+            refresh.setEnabled(auto);
+            region.setEnabled(!auto);
+            isp.setEnabled(!auto);
+            if (!auto) {
+                NetworkProfile detected = NetworkDefaults.current();
+                if (region.getText().length() == 0) region.setText(detected.region);
+                if (isp.getText().length() == 0) isp.setText(detected.isp);
+            }
+        });
+        refresh.setOnClickListener(v -> {
+            boolean alreadyAuto = NetworkDefaults.automatic();
+            saveSettings();
+            if (alreadyAuto) NetworkDefaults.retry();
+        });
+        TextView report = findViewById(R.id.multicast_report);
+        android.view.View diagnose = findViewById(R.id.multicast_diagnosis);
+        diagnose.setOnClickListener(v -> {
+            saveSettings();
+            NetworkDiagnosis.run(this, false);
+        });
+        WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData(NetworkDiagnosis.JOB).observe(this, jobs -> {
+            boolean active = false;
+            boolean failed = false;
+            if (jobs != null) for (WorkInfo job : jobs) {
+                if (!job.getState().isFinished()) active = true;
+                if (job.getState() == WorkInfo.State.FAILED) failed = true;
+            }
+            diagnose.setEnabled(!active);
+            report.setText(active ? "正在验证已知组播线路…" : failed ? "诊断失败，请重试" :
+                    Hawk.get(NetworkDiagnosis.REPORT, "换网后自动复测，手动诊断同时检查已配置的 udpxy"));
+        });
+        regionalEnabled = findViewById(R.id.regional_enabled);
+        regionalAuto = findViewById(R.id.regional_auto);
+        regionalIndex = findViewById(R.id.regional_index);
+        TextView regionalStatus = findViewById(R.id.regional_status);
+        android.view.View update = findViewById(R.id.regional_run);
+        update.setOnClickListener(v -> {
+            if (!RegionalLibrary.validIndex(regionalIndex.getText().toString().trim())) {
+                regionalIndex.setError("请填写 HTTPS 地址或留空");
+                return;
+            }
+            saveSettings();
+            if (RegionalLibrary.enabled()) RegionalLibrary.request(true, true);
+            else regionalStatus.setText(RegionalLibrary.status());
+        });
+        NetworkDefaults.status().observe(this, value -> regionalStatus.setText(RegionalLibrary.status()));
+        WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData(RegionalLibrary.JOB).observe(this, jobs -> {
+            boolean running = false, failed = false;
+            if (jobs != null) for (WorkInfo job : jobs) {
+                running |= job.getState() == WorkInfo.State.RUNNING;
+                failed |= job.getState() == WorkInfo.State.FAILED;
+            }
+            update.setEnabled(!running);
+            regionalStatus.setText(running ? "正在匹配并验证地区频道，可返回播放" :
+                    (failed ? "上次更新未完成 · " : "") + RegionalLibrary.status());
+        });
+        feeds = findViewById(R.id.discovery_feeds);
+        sap = findViewById(R.id.discovery_sap);
+        retry = findViewById(R.id.discovery_retry);
+        merge = findViewById(R.id.discovery_merge);
+        daily = findViewById(R.id.discovery_auto);
+        TextView status = findViewById(R.id.discovery_status);
+        android.view.View run = findViewById(R.id.discovery_run);
+        run.setOnClickListener(v -> {
+            saveSettings();
+            Discovery.run(this);
+        });
+        WorkManager.getInstance(this).getWorkInfosForUniqueWorkLiveData(Discovery.JOB).observe(this, jobs -> {
+            boolean active = false;
+            if (jobs != null) for (WorkInfo job : jobs) if (!job.getState().isFinished()) active = true;
+            run.setEnabled(!active);
+            status.setText(active ? "正在发现并验证线路，可返回播放" : Hawk.get(Discovery.STATUS, "尚未执行发现"));
+        });
+
         // 直播源设置
         spIpVersion = findViewById(R.id.sp_ip_version);
         cbAutoUpdate = findViewById(R.id.cb_auto_update);
@@ -311,6 +407,24 @@ public class LiveSettingsActivity extends AppCompatActivity {
     }
 
     private void loadSettings() {
+        playbackFeedback.setChecked(Hawk.get(HawkConfig.PLAYBACK_FEEDBACK, true));
+        stallRecovery.setChecked(Hawk.get(HawkConfig.LIVE_STALL_RECOVERY, true));
+        boolean auto = NetworkDefaults.automatic();
+        region.setText(Hawk.get(MulticastHistory.REGION, ""));
+        isp.setText(Hawk.get(MulticastHistory.ISP, ""));
+        autoNetwork.setChecked(auto);
+        region.setEnabled(!auto);
+        isp.setEnabled(!auto);
+        findViewById(R.id.iptv_refresh_network).setEnabled(auto);
+        regionalEnabled.setChecked(RegionalLibrary.enabled());
+        regionalAuto.setChecked(Hawk.get(RegionalLibrary.AUTO, true));
+        regionalIndex.setText(Hawk.get(RegionalLibrary.INDEX, ""));
+        feeds.setText(Hawk.get(Discovery.FEEDS, ""));
+        sap.setChecked(Hawk.get(Discovery.SAP, true));
+        retry.setChecked(Hawk.get(Discovery.RETRY, true));
+        merge.setChecked(Hawk.get(Discovery.MERGE, true));
+        daily.setChecked(Hawk.get(Discovery.AUTO, false));
+
         // 直播源设置
         if (spIpVersion != null) {
             String ipVersion = Hawk.get(HawkConfig.IPTV_IP_VERSION, "all");
@@ -451,7 +565,7 @@ public class LiveSettingsActivity extends AppCompatActivity {
         if (cbHwDecodeOnly != null) cbHwDecodeOnly.setChecked(Hawk.get(HawkConfig.LIVE_HW_DECODE_ONLY, true));
         if (cbAudioPassthrough != null) cbAudioPassthrough.setChecked(Hawk.get(HawkConfig.LIVE_AUDIO_PASSTHROUGH, true));
         if (cbFfmpegAudio != null) cbFfmpegAudio.setChecked(Hawk.get(HawkConfig.LIVE_FFMPEG_AUDIO, true));
-        if (cbMulticastDirect != null) cbMulticastDirect.setChecked(Hawk.get(HawkConfig.LIVE_MULTICAST_DIRECT, false));
+        if (cbMulticastDirect != null) cbMulticastDirect.setChecked(Hawk.get(HawkConfig.LIVE_MULTICAST_DIRECT, true));
         updateUdpxyButton();
 
         // 系统：开机自启（默认关闭）
@@ -1052,6 +1166,16 @@ public class LiveSettingsActivity extends AppCompatActivity {
     }
 
     private void saveSettingsInternal() {
+        putIfChanged(HawkConfig.PLAYBACK_FEEDBACK, playbackFeedback.isChecked());
+        putIfChanged(HawkConfig.LIVE_STALL_RECOVERY, stallRecovery.isChecked());
+        NetworkDefaults.configure(autoNetwork.isChecked(), region.getText().toString(), isp.getText().toString());
+        String index = regionalIndex.getText().toString().trim();
+        if (RegionalLibrary.validIndex(index)) {
+            RegionalLibrary.save(regionalEnabled.isChecked(), regionalAuto.isChecked(), index);
+        } else regionalIndex.setError("请填写 HTTPS 地址或留空");
+        Discovery.save(feeds.getText().toString().trim(), sap.isChecked(), retry.isChecked(),
+                merge.isChecked(), daily.isChecked());
+
         // 直播源设置
         if (spIpVersion != null) {
             // 适配器尚未就绪时 getSelectedItemPosition() 会返回 INVALID_POSITION(-1)，

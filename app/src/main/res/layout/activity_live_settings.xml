@@ -875,7 +875,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:focusable="true"
-            android:text="组播直连（不经代理直接播 rtp:// udp://，需接运营商 IPTV 网络）"
+            android:text="优先原生 UDP/RTP，失败后尝试 udpxy 和 HTTP"
             android:textColor="@color/text_secondary"
             android:textSize="16sp" />
 
@@ -887,6 +887,210 @@
             android:textColor="@color/text_tertiary"
             android:textSize="12sp" />
 
+        <CheckBox
+            android:id="@+id/iptv_auto_network"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="自动识别地区和运营商"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/iptv_network_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/iptv_refresh_network"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="重新识别当前网络" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="自动模式通过 IP9 查询公网出口归属地，蜂窝和 VPN 优先 HTTP。关闭后使用下方手动设置。"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/iptv_region"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:inputType="text"
+            android:maxLength="32"
+            android:hint="地区"
+            android:background="@drawable/glass_input"
+            android:padding="12dp"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_quaternary" />
+
+        <EditText
+            android:id="@+id/iptv_isp"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:inputType="text"
+            android:maxLength="32"
+            android:hint="运营商"
+            android:background="@drawable/glass_input"
+            android:padding="12dp"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_quaternary" />
+        <Button
+            android:id="@+id/multicast_diagnosis"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="一键组播网络诊断" />
+
+        <TextView
+            android:id="@+id/multicast_report"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+        <CheckBox
+            android:id="@+id/regional_enabled"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="42dp"
+            android:text="启用在线地区频道库（imDazui）"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <CheckBox
+            android:id="@+id/regional_auto"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="42dp"
+            android:text="非计费网络每 24 小时自动更新并验证"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <EditText
+            android:id="@+id/regional_index"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="42dp"
+            android:hint="补充 HTTPS 索引地址（可选）" android:inputType="textUri" android:textColorHint="@color/text_quaternary"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/regional_run"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="42dp"
+            android:text="更新并验证地区频道库"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/regional_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="42dp"
+            android:text=""
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="直播源发现 · 订阅目录或运营商 M3U / TXT 地址（每行一个，最多 16 个）"
+            android:textColor="@color/text_primary"
+            android:textSize="16sp" />
+
+        <EditText
+            android:id="@+id/discovery_feeds"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minLines="2"
+            android:maxLines="5"
+            android:background="@drawable/glass_input"
+            android:padding="12dp"
+            android:inputType="textMultiLine|textNoSuggestions"
+            android:hint="仅填写可信 HTTP(S) 地址，留空可单独发现组播"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_quaternary"
+            android:textSize="14sp" />
+
+        <CheckBox
+            android:id="@+id/discovery_auto"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="每 24 小时自动发现（联网时）"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <CheckBox
+            android:id="@+id/discovery_sap"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="接收局域网 SAP 组播公告（每次 12 秒）"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <CheckBox
+            android:id="@+id/discovery_retry"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="复测历史失效线路"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <CheckBox
+            android:id="@+id/discovery_merge"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="合并验证通过的线路（沿用每频道线路上限）"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/discovery_run"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="立即发现"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/discovery_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textColor="@color/text_primary"
+            android:textSize="14sp" />
+        <CheckBox
+            android:id="@+id/cb_playback_feedback"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:focusable="true"
+            android:text="在本机记录起播、卡顿和失败表现，计入综合分"
+            android:textColor="@color/text_secondary"
+            android:textSize="16sp" />
+        <CheckBox
+            android:id="@+id/cb_stall_recovery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:focusable="true"
+            android:text="播放中卡顿自动重连与换源"
+            android:textColor="@color/text_secondary"
+            android:textSize="16sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="有健康备用线路时，连续缓冲 5 秒或一分钟内 3 次缓冲达到 2 秒会换源。无健康备用时等待 8 秒，按 2、4、8 秒间隔择优重试。断网期间暂停。"
+            android:textColor="@color/text_tertiary"
+            android:textSize="12sp" />
         <!--============ 系统 ============ -->
         <TextView
             android:layout_width="wrap_content"

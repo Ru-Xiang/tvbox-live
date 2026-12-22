@@ -62,13 +62,18 @@ public final class StreamUrl {
      * 测速与播放因此请求的是同一个地址。
      */
     public static String playUrl(String raw) {
+        return MulticastUrl.rewrite(transportUrl(raw));
+    }
+
+    /** Strip metadata without committing to a multicast transport. */
+    public static String transportUrl(String raw) {
         if (raw == null) return null;
         String u = raw.trim();
         int sep = headerSeparator(u);
         if (sep >= 0) u = u.substring(0, sep);
         int label = u.indexOf('$');
         if (label > 0) u = u.substring(0, label);
-        return MulticastUrl.rewrite(u.trim());
+        return u.trim();
     }
 
     /**

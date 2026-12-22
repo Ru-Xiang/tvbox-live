@@ -1,6 +1,11 @@
 package com.github.tvbox.osc.api;
 
 import android.content.Context;
+import com.github.tvbox.osc.discovery.Candidate;
+import com.github.tvbox.osc.discovery.Discovery;
+import com.github.tvbox.osc.player.PlaybackWindow;
+import org.greenrobot.eventbus.EventBus;
+import java.util.LinkedHashMap;
 
 import com.github.tvbox.osc.bean.ChannelGroup;
 import com.github.tvbox.osc.bean.LiveChannel;
@@ -177,6 +182,10 @@ public class ChannelManager {
         this.channelGroups = new ArrayList<>();
         this.sourceBlacklist = loadSourceMap(HawkConfig.LIVE_SOURCE_BLACKLIST);
         this.sourceOrder = loadSourceMap(HawkConfig.LIVE_SOURCE_ORDER);
+        ioExecutor.execute(() -> {
+            speedTestEngine.history().load(database.channelDao(), System.currentTimeMillis());
+            discovered = Discovery.visible();
+        });
     }
 
     /** 从 Hawk 加载 channelKey -> List<url> 映射（用于线路黑名单/顺序） */
@@ -255,6 +264,14 @@ public class ChannelManager {
 
                 // 从网络获取
                 Timber.d("缓存过期或不存在，从网络获取...");
+                if (!discovered.isEmpty()) {
+                    rebuildDisplayGroups();
+                    if (!channelGroups.isEmpty()) {
+                        if (callback != null) callback.onChannelsLoaded(channelGroups);
+                        refreshInBackground(callback);
+                        return;
+                    }
+                }
                 fetchAndUpdateChannels(callback);
 
             } catch (Throwable e) {
@@ -1492,6 +1509,14 @@ public class ChannelManager {
                 }
             }
 
+            if (!discovered.isEmpty()) {
+                for (ChannelGroup group : display) {
+                    List<LiveChannel> rows = group.getChannels();
+                    for (int i = 0; i < rows.size(); i++) rows.set(i, rows.get(i).displayCopy());
+                }
+                Candidate.merge(display, discovered, Hawk.get(HawkConfig.IPTV_URLS_LIMIT, HawkConfig.DEFAULT_URLS_LIMIT),
+                        sourceBlacklist, System.currentTimeMillis());
+            }
             for (int i = 0; i < display.size(); i++) {
                 display.get(i).setGroupIndex(i);
             }
@@ -1704,7 +1729,7 @@ public class ChannelManager {
     }
 
     /** 用户置顶的线路（pinSource 保存的顺序首条）；没有置顶返回 null */
-    private String pinnedUrl(LiveChannel channel) {
+    public String pinnedUrl(LiveChannel channel) {
         if (channel == null) return null;
         List<String> order = sourceOrder.get(channel.getKey());
         if (order == null || order.isEmpty()) return null;
@@ -2875,4 +2900,51 @@ public class ChannelManager {
             }
         });
     }
+    public static final class CatalogChanged {}
+    private volatile List<Candidate> discovered = java.util.Collections.emptyList();
+    public List<LiveChannel> catalogSnapshot() throws Exception {
+        return ioExecutor.submit(() -> {
+            List<LiveChannel> snapshot = new ArrayList<>();
+            for (ChannelGroup g : loadFromDatabase()) snapshot.addAll(g.getChannels());
+            return snapshot;
+        }).get();
+    }
+
+    public void reloadDiscovery() {
+        ioExecutor.execute(() -> {
+            discovered = Discovery.visible();
+            rebuildDisplayGroups();
+            EventBus.getDefault().post(new CatalogChanged());
+        });
+    }
+
+    /** 仅复测仍属于当前频道库的失败地址，冷启动的后台任务也可读取。 */
+    public Map<String, SpeedTestResult> failedSources() throws Exception {
+        return ioExecutor.submit(() -> {
+
+            Map<String, SpeedTestResult> results = new LinkedHashMap<>();
+
+            for (ChannelGroup g : loadFromDatabase()) {
+                for (LiveChannel c : g.getChannels()) {
+                    for (String url : c.getSourceUrls()) {
+                        if (isSourceBlacklisted(c, url)) continue;
+                        for (String target : java.util.Collections.singletonList(url)) {
+                            SpeedTestResult old = speedTestEngine.getCachedResult(target);
+                            if (old != null && !old.isAvailable()) results.put(target, old);
+                        }
+                    }
+                }
+            }
+            return results;
+        }).get();
+    }
+
+    public void recordPlayback(String network, String url, PlaybackWindow.Sample sample) {
+        if (sample == null) return;
+        ioExecutor.execute(() -> {
+            com.github.tvbox.osc.service.PlaybackHistory history = speedTestEngine.history();
+            history.persist(database.channelDao(), history.record(network, url, sample, System.currentTimeMillis()));
+        });
+    }
+
 }

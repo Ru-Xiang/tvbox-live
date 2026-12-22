@@ -194,4 +194,19 @@ public class SpeedTestResult implements Serializable {
                 ", level=" + getSpeedLevel() +
                 '}';
     }
+    private Double variation;
+    public Double getVariation() { return variation; }
+    public void setVariation(double value) { variation = value; }
+
+    private boolean detailed;
+    private int samples, passed, failureStreak;
+    public boolean isDetailed() { return detailed; }
+    public void setDetailed(boolean value) { detailed = value; }
+    public int getSamples() { return samples; }
+    public int getPassed() { return passed; }
+    public void setSegments(int total, int good) { samples = total; passed = good; }
+    public int getFailureStreak() { return failureStreak; }
+    public void setFailureStreak(int value) { failureStreak = value; }
+
+
 }

@@ -15,6 +15,7 @@ import com.google.android.exoplayer2.upstream.DataSourceException;
 import com.google.android.exoplayer2.upstream.DataSpec;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.DatagramPacket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -251,4 +252,60 @@ public final class MulticastDataSource extends BaseDataSource {
             }
         }
     }
+    public static final class Session implements MulticastScope.Resource {
+        private final MulticastScope scope;
+        private boolean closed;
+        public final TransportStreamReceiver receiver;
+        private WifiManager.MulticastLock lock;
+
+        public Session(Context context, MulticastEndpoint endpoint, MulticastScope scope) throws IOException {
+            this.scope = scope;
+            if (scope.isClosed()) throw new InterruptedIOException("组播任务已结束");
+            try {
+                WifiManager wifi = (WifiManager) context.getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wifi != null && wifi.isWifiEnabled()) {
+                    lock = wifi.createMulticastLock("TVBoxLive:IPTV");
+                    lock.acquire();
+                }
+            } catch (RuntimeException e) {
+                Timber.w(e, "无法获取 Wi-Fi 组播锁，尝试直接接收");
+            }
+            try {
+                if (scope.isClosed()) throw new InterruptedIOException("组播任务已结束");
+                receiver = new TransportStreamReceiver(endpoint, scope);
+            } catch (IOException | RuntimeException e) {
+                releaseLock();
+                throw e;
+            }
+            scope.register(this);
+        }
+
+        public synchronized boolean hasWifiLock() {
+            return lock != null && lock.isHeld();
+        }
+
+        private void releaseLock() {
+            try {
+                if (lock != null && lock.isHeld()) lock.release();
+            } catch (RuntimeException e) {
+                Timber.w(e, "释放组播锁失败");
+            } finally {
+                lock = null;
+            }
+        }
+
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            try {
+                receiver.close();
+            } finally {
+                releaseLock();
+                scope.unregister(this);
+            }
+        }
+    }
+
+
 }

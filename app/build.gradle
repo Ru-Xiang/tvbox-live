@@ -4,8 +4,6 @@ plugins {
 
 android {
     compileSdkVersion rootProject.ext.compileSdkVersion
-    // 显式指定构建工具版本，与构建镜像内已安装的版本对齐，避免联网拉取缺失版本
-    buildToolsVersion "33.0.2"
     namespace 'com.github.tvbox.osc'
 
     defaultConfig {
@@ -36,12 +34,12 @@ android {
 
     signingConfigs {
         release {
-            // keystore 与密码可通过环境变量覆盖，未设置时使用项目内置默认值
+            // 签名信息由本地环境提供，仓库不包含密钥和密码
             def ksFile = System.getenv('TVBOX_KEYSTORE') ?: "${rootProject.projectDir}/tvboxlive.keystore"
             storeFile file(ksFile)
-            storePassword System.getenv('TVBOX_KEYSTORE_PASSWORD') ?: 'tvboxlive123'
-            keyAlias System.getenv('TVBOX_KEY_ALIAS') ?: 'tvboxlive'
-            keyPassword System.getenv('TVBOX_KEY_PASSWORD') ?: 'tvboxlive123'
+            storePassword System.getenv('TVBOX_KEYSTORE_PASSWORD')
+            keyAlias System.getenv('TVBOX_KEY_ALIAS')
+            keyPassword System.getenv('TVBOX_KEY_PASSWORD')
         }
     }
 
@@ -76,6 +74,7 @@ android {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation 'androidx.multidex:multidex:2.0.1'
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.9.0'

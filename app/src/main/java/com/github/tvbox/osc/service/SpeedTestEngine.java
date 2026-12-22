@@ -369,6 +369,7 @@ public class SpeedTestEngine {
                 if (url == null || url.isEmpty()) continue;
                 String name = compact ? optStr(o, "n") : optStr(o, "channelName");
                 SpeedTestResult r = new SpeedTestResult(url, name != null ? name : "");
+                r.setDetailed(true);
                 r.setSpeed(o.optDouble(compact ? "s" : "speed", 0));
                 // 缺字段按"未知延迟"(-1) 处理，而不是 0（0 现在表示同毫秒内响应，评分满分）
                 r.setLatency(o.optLong(compact ? "l" : "latency", -1));
@@ -1603,6 +1604,7 @@ public class SpeedTestEngine {
      */
     public void clearCache() {
         resultCache.clear();
+        health.clear();
         // 重置增量持久化状态，避免残留的脏计数在下轮测速立即触发落盘
         dirtyCount.set(0);
         lastPersistTime = 0L;
@@ -1700,9 +1702,10 @@ public class SpeedTestEngine {
         if (prev.getRealtime() <= 0 && prev.getSpeed() <= 0) return null;
         if (prev.isHls() != checked.isHls()) return null;
         long age = System.currentTimeMillis() - prev.getMeasuredTime();
-        if (age < 0 || age > REUSE_MAX_AGE_MS) return null;
+        if (age < 0 || age > Math.min(REUSE_MAX_AGE_MS, SpeedPlan.ttl(prev, 24))) return null;
         if (StreamProbe.canProbe(checked.getUrl())) return null; // 验证阶段已完整探测过，用验证结果即可
         SpeedTestResult r = new SpeedTestResult(checked.getUrl(), checked.getChannelName());
+        r.setDetailed(true);
         r.setAvailable(true);
         r.setStatus(2);
         r.setSpeed(prev.getSpeed());
@@ -1983,6 +1986,7 @@ public class SpeedTestEngine {
     private SpeedTestResult probeStreamLine(String urlStr, String channelName, int timeoutSeconds,
                                             boolean allowCached, ConnectInfo connectInfo) {
         SpeedTestResult result = new SpeedTestResult(urlStr, channelName);
+        result.setDetailed(true);
         long deadline = System.currentTimeMillis() + Math.max(2, timeoutSeconds) * 1000L;
         StreamProbe.Outcome o = StreamProbe.probe(urlStr, deadline, allowCached);
         // 建连结果交给按主机熔断：RTMP/RTSP 服务器整台挂掉时，同主机的其余线路延后复核，不再逐条等超时
@@ -2084,6 +2088,7 @@ public class SpeedTestEngine {
      */
     private static SpeedTestResult udpxyBusy(String urlStr, String channelName) {
         SpeedTestResult r = new SpeedTestResult(urlStr, channelName);
+        r.setDetailed(true);
         r.setAvailable(false);
         r.setStatus(3);
         r.setFailureType(UNTESTABLE);
@@ -2095,6 +2100,7 @@ public class SpeedTestEngine {
     private SpeedTestResult verifyLineInner(String urlStr, String channelName, int timeoutSeconds,
                                             int connectCapMs, ConnectInfo connectInfo) {
         SpeedTestResult result = new SpeedTestResult(urlStr, channelName);
+        result.setDetailed(true);
         result.setStatus(1);
         String url = cleanUrl(urlStr);
         if (!ProtocolFilter.isSpeedTestable(url)) {
@@ -2285,6 +2291,7 @@ public class SpeedTestEngine {
 
     private SpeedTestResult performSpeedTestInner(String urlStr, String channelName, int timeoutSeconds) {
         SpeedTestResult result = new SpeedTestResult(urlStr, channelName);
+        result.setDetailed(true);
         result.setStatus(1);
 
         int budget = Math.max(2, timeoutSeconds);
@@ -3597,6 +3604,7 @@ public class SpeedTestEngine {
     /** 同主机代表线路复核仍连不上时，其余线路的失败结果（与代表线路同一失败类型，断网判定口径不变） */
     private static SpeedTestResult hostDownResult(SpeedTestTask t, SpeedTestResult rep) {
         SpeedTestResult r = new SpeedTestResult(t.url, t.channel.getChannelName());
+        r.setDetailed(true);
         r.setAvailable(false);
         r.setStatus(3);
         r.setLatency(-1);
@@ -3760,4 +3768,26 @@ public class SpeedTestEngine {
             this.host = host;
         }
     }
+
+    public static final String FAILURE_UNSUPPORTED = UNTESTABLE, FAILURE_HIGH_LATENCY = "HIGH_LATENCY";
+    private final PlaybackHistory history = new PlaybackHistory();
+    private final SourceHealth health = new SourceHealth();
+    public PlaybackHistory history() { return history; }
+    public SourceHealth health() { return health; }
+    static String key(String network, String url) { return network.length() + ":" + network + url; }
+    public void networkChanged() { cancel(); health.clear(); }
+    public void recoveredByDiscovery(SpeedTestResult old) {
+        if (old == null || old.isAvailable()) return;
+        synchronized (resultCache) {
+            if (resultCache.get(old.getUrl()) == old) resultCache.remove(old.getUrl());
+        }
+    }
+    public boolean isCooling(String url, boolean test) {
+        return health.cooling(url, System.currentTimeMillis(), getCachedResult(url), test);
+    }
+    public PlaybackHistory.Rating rating(String network, String url, boolean feedback) {
+        return history.rating(key(network, com.github.tvbox.osc.player.MulticastEndpoint.healthKey(url)),
+                getCachedResult(url), feedback, System.currentTimeMillis());
+    }
+
 }

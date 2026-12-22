@@ -51,6 +51,14 @@ public class App extends Application {
 
         // 初始化 Hawk 配置存储
         initHawk();
+        try {
+            if (Hawk.isBuilt()) {
+                com.github.tvbox.osc.discovery.NetworkDiagnosis.monitor(this);
+                com.github.tvbox.osc.discovery.Discovery.schedule(this);
+            }
+        } catch (RuntimeException e) {
+            Timber.w(e, "IPTV discovery unavailable");
+        }
 
         try {
             // 测速改为手动或"周期性打开时提示"，取消任何已注册的后台周期任务

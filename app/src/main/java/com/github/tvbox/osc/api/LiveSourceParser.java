@@ -582,6 +582,9 @@ public class LiveSourceParser {
                                     String groupName, String channelName,
                                     String url, String epgId, String logoUrl) {
         // 获取或创建分组
+        com.github.tvbox.osc.player.MulticastEndpoint endpoint =
+                com.github.tvbox.osc.player.MulticastEndpoint.parse(url);
+        if (endpoint != null) url = endpoint.nativeUrl();
         ChannelGroup group = groupMap.get(groupName);
         if (group == null) {
             group = new ChannelGroup(groupName, groupMap.size());
@@ -620,6 +623,7 @@ public class LiveSourceParser {
      * <p>判定统一走 {@link com.github.tvbox.osc.util.ProtocolFilter}，与测速、播放处保持一致。
      */
     private boolean isValidUrl(String url) {
-        return com.github.tvbox.osc.util.ProtocolFilter.isSupported(url);
+        return com.github.tvbox.osc.player.MulticastEndpoint.parse(url) != null
+                || com.github.tvbox.osc.util.ProtocolFilter.isSupported(url);
     }
 }
