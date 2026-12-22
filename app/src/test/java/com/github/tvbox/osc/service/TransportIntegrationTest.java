@@ -145,4 +145,72 @@ public class TransportIntegrationTest {
         assertFalse(cache.get(relay).isAvailable());
     }
 
+
+    @Test public void explicitRelayWithHeadersPrecedesOrdinaryHttp() {
+        String relay = BASE + "/udp/239.1.1.1:1234|User-Agent=TV";
+        List<String> lines = Arrays.asList(HTTP, relay, UDP + "|User-Agent=TV");
+        PlaybackRoute route = PlaybackRoute.choose(lines, null, false, true, "",
+                Collections.singleton(UDP), u -> false);
+        assertEquals(relay, route.url);
+        assertEquals(Arrays.asList(lines.get(2), relay), PlaybackRoute.limit(lines, 2));
+    }
+
+    @Test public void ssmProxyRetainsDistinctRequestHeaders() {
+        SpeedRound round = new SpeedRound(false, BASE, 1, 24);
+        String ssm = "rtp://10.0.0.1@239.1.1.1:1234";
+        for (String suffix : Arrays.asList("|Referer=one", "|Referer=two")) {
+            String url = round.targets(ssm + suffix).get(0);
+            assertEquals(BASE + "/rtp/239.1.1.1:1234" + suffix, url);
+            assertTrue(round.schedule(url));
+        }
+    }
+
+    @Test public void circuitSkipsDoNotExtendBackoff() {
+        SpeedTestResult prev = null;
+        for (int i = 0; i < 8; i++) {
+            SpeedTestResult skip = result(UDP, false, WIFI);
+            skip.setFailureType(SpeedTestEngine.UNTESTABLE);
+            SpeedRound.record(skip, prev, WIFI);
+            prev = skip;
+        }
+        SpeedTestResult failed = result(UDP, false, WIFI);
+        SpeedRound.record(failed, prev, WIFI);
+        assertEquals(900000L, SpeedPlan.ttl(failed, 24));
+    }
+
+
+    @Test public void cachedSuccessCannotMaskOfflineLiveProbes() throws Exception {
+        SpeedTestResult cached = result(HTTP, true, WIFI).forRound(NOW + 1);
+        SpeedTestResult timeout = result(HTTP + "2", false, WIFI);
+        timeout.setFailureType("TIMEOUT");
+        List<SpeedTestResult> all = Arrays.asList(cached, timeout);
+        List<SpeedTestResult> fresh = Collections.singletonList(timeout);
+        assertTrue(SpeedTestEngine.fullNetworkAbort(all, fresh, () -> false));
+        assertFalse(SpeedTestEngine.fullNetworkAbort(all, fresh, () -> true));
+        assertFalse(SpeedTestEngine.fullNetworkAbort(all, Collections.emptyList(),
+                () -> { throw new AssertionError("cache-only round"); }));
+        timeout.setFailureType("HTTP_ERROR");
+        assertFalse(SpeedTestEngine.fullNetworkAbort(all, fresh, () -> false));
+    }
+
+
+    @Test public void rollbackSurvivesProfilePromotionAndPreservesNewerWrites() {
+        ProbeCache cache = new ProbeCache(8, () -> WIFI);
+        ProbeCache.Undo undo = new ProbeCache.Undo();
+        SpeedTestResult prior = result(HTTP, true, WIFI);
+        cache.put(HTTP, prior);
+        cache.putTracked(HTTP, result(HTTP, false, "session:boot"), undo);
+        cache.putTracked(UDP, result(UDP, false, "session:boot"), undo);
+        cache.putTracked(BASE, result(BASE, false, "session:boot"), undo);
+        cache.promote("session:boot", WIFI, undo);
+        assertFalse(cache.get(HTTP).isAvailable());
+        SpeedTestResult newer = result(UDP, true, WIFI);
+        cache.put(UDP, newer);
+        cache.rollback(undo);
+        assertSame(prior, cache.get(HTTP));
+        assertSame(newer, cache.get(UDP));
+        assertNull(cache.get(BASE));
+        assertNull(cache.lookup("session:boot", HTTP));
+    }
+
 }

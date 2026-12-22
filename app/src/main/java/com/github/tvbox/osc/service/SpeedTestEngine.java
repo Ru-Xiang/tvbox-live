@@ -130,6 +130,7 @@ public class SpeedTestEngine {
          * "周期性打开时提示测速"也会被一次单频道测速压下去。
          */
         final boolean partial;
+        final ProbeCache.Undo undo = new ProbeCache.Undo();
         final SpeedRound probes = new SpeedRound(MulticastUrl.directEnabled(),
                 MulticastUrl.udpxy(), MulticastCircuit.NETWORK.generation(),
                 Hawk.get(HawkConfig.SPEED_TEST_INTERVAL, HawkConfig.DEFAULT_SPEED_TEST_INTERVAL));
@@ -179,6 +180,11 @@ public class SpeedTestEngine {
 
     /** 最近一轮完整跑完的测速开始时间（见 getLastRoundStartedAt），持久化在 Hawk */
     private volatile long lastRoundStartedAt;
+    private volatile long abortedFullRoundAt;
+
+    public boolean abortedFullRound(long start) {
+        return start > 0 && start == abortedFullRoundAt;
+    }
 
     /**
      * 最近一次完整跑完的<b>局部轮次</b>（见 Round#partial）的快照；在该轮 onAllComplete 之前发布。
@@ -796,7 +802,6 @@ public class SpeedTestEngine {
         // 频道 key 供持久化时按频道圈定重排/裁剪范围；测前缓存供疑似断网时整轮回滚
         final java.util.Set<String> roundChannelKeys;
         final List<LiveChannel> roundChannels;
-        final java.util.Map<String, SpeedTestResult> prevResults;
         boolean hadAvail = false;
         if (round.partial) {
             roundChannelKeys = new java.util.HashSet<>();
@@ -806,17 +811,16 @@ public class SpeedTestEngine {
                 roundChannelKeys.add(ch.getKey());
                 roundChannels.add(ch);
             }
-            prevResults = new java.util.HashMap<>();
-            for (SpeedTestTask t : tasks) {
-                if (t == null || t.url == null || prevResults.containsKey(t.url)) continue;
-                SpeedTestResult r = resultCache.get(t.url);
-                prevResults.put(t.url, r); // null 也记录：回滚时删除本轮新写入的条目
-                if (r != null && r.isAvailable()) hadAvail = true;
+            for (SpeedTestTask task : tasks) {
+                SpeedTestResult prior = resultCache.get(task.url);
+                if (prior != null && prior.isAvailable()) {
+                    hadAvail = true;
+                    break;
+                }
             }
         } else {
             roundChannelKeys = null;
             roundChannels = null;
-            prevResults = null;
         }
         final boolean hadAvailableBefore = hadAvail;
 
@@ -877,6 +881,8 @@ public class SpeedTestEngine {
             // 先于任何任务提交记录：本轮任务写入的 testTime 一定 >= startTime
             round.startTime = startTime;
             List<SpeedTestResult> allResults = Collections.synchronizedList(new ArrayList<>());
+            // 仅真实连接可证明当前网络正常。与 allResults 同在 round 锁内写，收尾封口后读。
+            List<SpeedTestResult> liveResults = new ArrayList<>();
             List<Future<?>> futures = new ArrayList<>();
             final List<Future<?>> measureFutures = Collections.synchronizedList(new ArrayList<>());
 
@@ -910,6 +916,7 @@ public class SpeedTestEngine {
                         if (cancelled.get() || round.stale() || round.finished) return;
 
                         allResults.add(result);
+                        if (!cached) liveResults.add(result);
                         // udpxy 代理忙、没测成：已有旧结果时保留旧结果与速度，不用"不可测速"覆盖
                         final boolean keepPrev = UDPXY_BUSY_MSG.equals(result.getErrorMsg())
                                 && resultCache.get(task.url) != null;
@@ -918,8 +925,11 @@ public class SpeedTestEngine {
                             synchronized (resultCache) {
                                 if (round.stale()) return;
                                 if (cached) result.setMetricNetwork(round.network);
-                                else SpeedRound.record(result, resultCache.get(task.url), round.network);
-                                resultCache.put(task.url, result);
+                                else SpeedRound.record(result, resultCache.lookup(round.network, task.url), round.network);
+                                if (round.partial || (!cached && !result.isAvailable()
+                                        && ChannelManager.isNetworkFailure(result.getFailureType()))) {
+                                    resultCache.putTracked(task.url, result, round.undo);
+                                } else resultCache.put(task.url, result);
                             }
                         }
                         // 更新频道速度信息
@@ -1405,22 +1415,25 @@ public class SpeedTestEngine {
                 // 回滚本轮缓存与频道测速值，不应用结果，避免把好频道隐藏并从本地列表剔除
                 boolean downRound = false;
                 boolean partialAborted = false;
-                if (!round.partial) {
+                if (!round.partial && !round.stale() && !cancelled.get() && !round.superseded) {
                     try {
-                        downRound = isNetworkDownRound(allResults);
+                        downRound = fullNetworkAbort(allResults, liveResults, SpeedTestEngine::isInternetReachable);
                     } catch (Throwable ignore) {
                     }
-                } else if (hadAvailableBefore && !cancelled.get() && !round.superseded) {
+                } else if (round.partial && !round.stale() && hadAvailableBefore && !cancelled.get() && !round.superseded) {
                     try {
                         partialAborted = isPartialNetworkAbort(allResults) && !isInternetReachable();
                     } catch (Throwable ignore) {
                     }
                     if (partialAborted) {
-                        rollbackPartialRound(prevResults, allResults, roundChannels);
+                        resultCache.rollback(round.undo);
+                        if (!round.stale() && !round.superseded) restoreChannelMetrics(roundChannels, tasks);
                         Timber.w("单频道测速全部因网络类错误失败且外网探测不通，判为网络异常，本轮结果已回滚");
                     }
                 }
                 if (downRound) {
+                    if (!round.stale() && !round.superseded && !cancelled.get())
+                        resultCache.rollback(round.undo);
                     Timber.w("本轮测速疑似网络不可用，跳过剔除不可用线路，且不记为一次成功测速");
                 }
                 // 用户置顶的线路即使测速失败也不剔除（用户确认能播，测速可能因缺 UA/Referer 或阈值误判）
@@ -1466,6 +1479,7 @@ public class SpeedTestEngine {
                         Hawk.put(HawkConfig.SPEED_TEST_LAST_TIME, System.currentTimeMillis());
                     }
                     // 先于 onAllComplete 更新：回调里生成本地列表时据此区分本轮结果与旧结果
+                    abortedFullRoundAt = downRound ? startTime : 0L;
                     lastRoundStartedAt = startTime;
                     try {
                         Hawk.put(HawkConfig.SPEED_TEST_LAST_ROUND_START, startTime);
@@ -1642,7 +1656,7 @@ public class SpeedTestEngine {
         synchronized (resultCache) {
             Round round = currentRound;
             if (round != null && !round.stale() && old.equals(round.network)) round.network = next;
-            resultCache.promote(old, next);
+            resultCache.promote(old, next, round == null ? null : round.undo);
         }
     }
 
@@ -3459,6 +3473,13 @@ public class SpeedTestEngine {
      * 判定规则复用 {@link ChannelManager#isNetworkDownRound}：没有任何可用线路，
      * 或可用不足 2% 且 90% 以上的失败是网络类（DNS/连接/超时）。
      */
+    static boolean fullNetworkAbort(List<SpeedTestResult> all, List<SpeedTestResult> live,
+                                    java.util.concurrent.Callable<Boolean> reachable) throws Exception {
+        if (isNetworkDownRound(all)) return true;
+        // 混合轮次可能只有缓存成功。所有实测均为网络故障时再独立确认，避免误删频道。
+        return live.size() < all.size() && isPartialNetworkAbort(live) && !reachable.call();
+    }
+
     private static boolean isNetworkDownRound(List<SpeedTestResult> results) {
         List<SpeedTestResult> snapshot;
         synchronized (results) {
@@ -3498,33 +3519,11 @@ public class SpeedTestEngine {
         return tested > 0 && netFail == tested;
     }
 
-    /**
-     * 回滚一个疑似网络异常的局部轮次：缓存恢复为测前快照，频道上的测速值与最佳指标按恢复后的缓存重算。
-     *
-     * <p>缓存逐条按"仍是本轮写入的那个对象"才恢复（类似 CAS）：本轮被顶替后新一轮可能已写入同一 URL
-     * 的新结果，期间用户也可能清空了测速缓存，这两种情况都不能用测前的旧结果覆盖回去。
-     */
-    private void rollbackPartialRound(java.util.Map<String, SpeedTestResult> prev,
-                                      List<SpeedTestResult> roundResults,
-                                      List<LiveChannel> channels) {
-        if (prev == null || prev.isEmpty()) return;
-        java.util.Set<SpeedTestResult> mine =
-                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<SpeedTestResult, Boolean>());
-        synchronized (roundResults) {
-            mine.addAll(roundResults);
-        }
-        synchronized (resultCache) {
-            for (java.util.Map.Entry<String, SpeedTestResult> e : prev.entrySet()) {
-                SpeedTestResult cur = resultCache.get(e.getKey());
-                if (cur == null || !mine.contains(cur)) continue;
-                if (e.getValue() == null) {
-                    resultCache.remove(e.getKey());
-                } else {
-                    resultCache.put(e.getKey(), e.getValue());
-                }
-            }
-        }
+    /** 缓存回滚后重算单频道的速度与最佳指标。 */
+    private void restoreChannelMetrics(List<LiveChannel> channels, List<SpeedTestTask> tasks) {
         if (channels == null) return;
+        java.util.Set<String> touched = new java.util.HashSet<>();
+        for (SpeedTestTask task : tasks) touched.add(task.logical);
         long fullRoundStart = lastRoundStartedAt;
         for (LiveChannel ch : channels) {
             if (ch == null) continue;
@@ -3535,7 +3534,7 @@ public class SpeedTestEngine {
                     if (urls == null || sp == null) continue;
                     for (int i = 0; i < urls.size() && i < sp.size(); i++) {
                         String u = urls.get(i);
-                        if (u == null || !prev.containsKey(u)) continue;
+                        if (u == null || !touched.contains(u)) continue;
                         SpeedTestResult r = getCachedResult(u);
                         sp.set(i, r != null ? r.getSpeed() : 0d);
                     }

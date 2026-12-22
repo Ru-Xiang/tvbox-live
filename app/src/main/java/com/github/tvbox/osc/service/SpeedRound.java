@@ -35,8 +35,8 @@ final class SpeedRound {
             if (com.github.tvbox.osc.util.MulticastUrl.isMulticast(base) && !plan.proxy.isEmpty()) {
                 String group = com.github.tvbox.osc.util.MulticastUrl.groupAndPort(base);
                 if (group != null && !group.startsWith(":"))
-                    return Collections.singletonList(plan.proxy + (base.regionMatches(true, 0, "rtp", 0, 3)
-                            ? "/rtp/" : "/udp/") + group);
+                    return Collections.singletonList(PlaybackRoute.probeAddress(source, plan.proxy + (base.regionMatches(true, 0, "rtp", 0, 3)
+                            ? "/rtp/" : "/udp/") + group));
             }
             return Collections.singletonList(source);
         }
@@ -63,6 +63,8 @@ final class SpeedRound {
     static void record(SpeedTestResult result, SpeedTestResult previous, String network) {
         result.setMetricNetwork(network);
         int prior = previous == null ? 0 : previous.getFailureStreak();
-        result.setFailureStreak(result.isAvailable() ? 0 : Math.min(8, prior + 1));
+        // 熔断或无法判断不代表真实失败，也不清除已有的失败历史。
+        if (SpeedTestEngine.UNTESTABLE.equals(result.getFailureType())) result.setFailureStreak(prior);
+        else result.setFailureStreak(result.isAvailable() ? 0 : Math.min(8, prior + 1));
     }
 }

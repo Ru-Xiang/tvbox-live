@@ -84,7 +84,7 @@ public final class PlaybackRoute {
         for (String source : urls) {
             if (!ChannelCatalog.isPlayable(source)) continue;
             MulticastEndpoint endpoint = endpointOf(source);
-            boolean explicitRelay = endpoint == null && RELAY.matcher(source).matches();
+            boolean explicitRelay = endpoint == null && isRelay(source);
             boolean preferredSource = source.equals(preferred);
             for (int mode = 0; mode < 3; mode++) {
                 String url;
@@ -145,8 +145,8 @@ public final class PlaybackRoute {
         String http = null;
         for (String url : urls) {
             if (url == null) continue;
-            if (multicast == null && MulticastEndpoint.parse(url) != null) multicast = url;
-            if (RELAY.matcher(url).matches()) {
+            if (multicast == null && endpointOf(url) != null) multicast = url;
+            if (isRelay(url)) {
                 if (relay == null) relay = url;
             } else if (http == null && (url.startsWith("http://") || url.startsWith("https://"))) {
                 http = url;
@@ -162,6 +162,10 @@ public final class PlaybackRoute {
         }
         return selected;
     }
+    private static boolean isRelay(String source) {
+        return RELAY.matcher(com.github.tvbox.osc.util.StreamUrl.transportUrl(source)).matches();
+    }
+
     private static MulticastEndpoint endpointOf(String source) {
         return MulticastEndpoint.parse(com.github.tvbox.osc.util.StreamUrl.transportUrl(source));
     }

@@ -1971,7 +1971,7 @@ public class ChannelManager {
         // "全部线路不可用"而隐藏，本地列表被空列表覆盖，且失败结果已落盘，之后每次启动都是空列表。
         // 此时不过滤、不裁剪、不写库、不生成本地列表，并把本轮失败记为"未测"。
         long[] stats = countRoundResults(rawGroups, roundStart);
-        if (isNetworkDownRound(stats)) {
+        if (speedTestEngine.abortedFullRound(roundStart) || isNetworkDownRound(stats)) {
             long at = roundStart > 0 ? roundStart : stats[3];
             try {
                 // 连续多轮断网：保留最早一轮的起点，前几轮断网写入的失败同样继续视为"未测"
