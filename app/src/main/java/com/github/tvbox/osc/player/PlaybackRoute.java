@@ -109,15 +109,16 @@ public final class PlaybackRoute {
                 boolean priority = preferredSource && (mode != 1 || explicitRelay || !nativeEnabled);
                 int rank = priority ? -1 : (preferHttp ? 2 - mode : mode);
                 if (blocked && mode == 0 && !(manual && priority)) continue;
+                String probe = probeAddress(source, url);
                 if (policy == Mode.RETRY) {
                     rank = 0;
-                } else if (!(manual && priority) && (cooling.contains(url)
+                } else if (!(manual && priority) && (cooling.contains(url) || (!probe.equals(url) && cooling.contains(probe))
                         || (mode == 0 && !source.equals(url) && cooling.contains(source)))) {
                     if (policy == Mode.HEALTHY) continue;
                     rank += 10;
                 }
                 if (rank > bestRank) continue;
-                int score = quality.priority(url);
+                int score = quality.priority(policy == Mode.RETRY ? url : probe);
                 if (policy == Mode.RETRY && score == Integer.MIN_VALUE) continue;
                 if (url.equals(lastStable) && rank < incumbentRank) {
                     incumbentRank = rank;
@@ -190,6 +191,14 @@ public final class PlaybackRoute {
         String logical = logical(route, playing);
         return logical != null && (subscription != null && subscription.contains(logical)
                 || display != null && display.contains(logical));
+    }
+
+
+    /** 动态代理沿用订阅的请求头，重试和频道操作仍分别使用实际 URL 与逻辑 URL。 */
+    public static String probeAddress(String source, String url) {
+        if (source == null || url == null || source.equals(url) || !url.startsWith("http")) return url;
+        int suffix = source.indexOf('|');
+        return suffix < 0 ? url : url + source.substring(suffix);
     }
 
 }

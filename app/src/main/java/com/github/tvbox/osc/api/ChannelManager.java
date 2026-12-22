@@ -1514,12 +1514,12 @@ public class ChannelManager {
                     List<LiveChannel> rows = group.getChannels();
                     for (int i = 0; i < rows.size(); i++) rows.set(i, rows.get(i).displayCopy());
                 }
-                Candidate.merge(display, discovered, Hawk.get(HawkConfig.IPTV_URLS_LIMIT, HawkConfig.DEFAULT_URLS_LIMIT),
-                        sourceBlacklist, System.currentTimeMillis());
+                Candidate.mergeForRanking(display, discovered, sourceBlacklist, System.currentTimeMillis());
                 if (Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true)) reorderGroups(display, null);
                 for (ChannelGroup group : display) for (LiveChannel row : group.getChannels()) {
                     applySourcePrefs(row);
                 }
+                trimRankedGroups(display, null);
             }
             for (int i = 0; i < display.size(); i++) {
                 display.get(i).setGroupIndex(i);
@@ -1765,10 +1765,14 @@ public class ChannelManager {
 
     /** @param only 只裁剪这些频道（按对象身份）；null 表示全部频道 */
     private synchronized void applyUrlsLimitToRaw(java.util.Set<LiveChannel> only) {
+        trimRankedGroups(rawGroups, only);
+    }
+
+    private void trimRankedGroups(List<ChannelGroup> groups, java.util.Set<LiveChannel> only) {
         int urlsLimit = Hawk.get(HawkConfig.IPTV_URLS_LIMIT, HawkConfig.DEFAULT_URLS_LIMIT);
-        if (urlsLimit <= 0 || rawGroups == null) return;
+        if (urlsLimit <= 0 || groups == null) return;
         int trimmed = 0;
-        for (ChannelGroup group : new ArrayList<>(rawGroups)) {
+        for (ChannelGroup group : new ArrayList<>(groups)) {
             if (group == null || group.getChannels() == null) continue;
             for (LiveChannel ch : new ArrayList<>(group.getChannels())) {
                 if (ch == null) continue;

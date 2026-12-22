@@ -86,4 +86,18 @@ public class RecoveryIntegrationTest {
         for (int i=1;i<=3;i++) circuit.report(gen,"239.1.1."+i,false,2000+i);
         assertFalse(circuit.blocked(2100));
     }
+
+    @Test public void lastProxyDeletionMatchesLogicalSourceAndCancelsPendingWork() {
+        session.start(1);
+        PlaybackRoute proxy = PlaybackRoute.choose(Collections.singletonList(UDP), null, false,
+                true, BASE, Collections.singleton(UDP), u -> false);
+        session.retry(0, 2000, () -> fail("deleted route"));
+        Runnable stale = posted.get(0);
+        assertEquals(UDP, PlaybackRoute.logical(proxy,proxy.url));
+        session.stop(false);
+        stale.run();
+        assertFalse(session.restartAfterFailure(2,true));
+        assertTrue(posted.isEmpty());
+    }
+
 }

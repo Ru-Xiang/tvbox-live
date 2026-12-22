@@ -1043,7 +1043,8 @@ public class SpeedTestEngine {
                         SpeedTestResult prev = resultCache.get(task.url);
                         // 整轮测速：近期实测过且结果良好的线路，验证能连上后直接沿用上次的速度与倍率，不再实测
                         // （单频道测速是用户主动要求，总是完整实测）
-                        SpeedTestResult reused = round.force ? null : reuseRecent(prev, checked);
+                        SpeedTestResult reused = round.probes.reusable(prev, System.currentTimeMillis(), round.force)
+                                ? reuseRecent(prev, checked) : null;
                         if (reused != null) {
                             fin.finish(task, reused);
                             synchronized (tr) {
@@ -3857,7 +3858,10 @@ public class SpeedTestEngine {
         return health.cooling(url, System.currentTimeMillis(), transportResult(url), test);
     }
     public PlaybackHistory.Rating rating(String network, String url, boolean feedback) {
-        return history.rating(key(network, MulticastEndpoint.healthKey(url)),
+        String historyUrl = url;
+        if (url.indexOf('|') >= 0 && MulticastEndpoint.fromRelay(StreamUrl.transportUrl(url)) != null)
+            historyUrl = StreamUrl.transportUrl(url);
+        return history.rating(key(network, MulticastEndpoint.healthKey(historyUrl)),
                 resultCache.lookup(network, url), feedback, System.currentTimeMillis());
     }
 

@@ -129,10 +129,17 @@ public final class Candidate {
             }
             groups.add(copy);
         }
-        merge(groups, pool, 0, blacklist, now);
+        mergeForRanking(groups, pool, blacklist, now);
         ArrayList<LiveChannel> result = new ArrayList<>();
         for (ChannelGroup group : groups) result.addAll(group.getChannels());
         return result;
+    }
+
+
+    /** 仅在合并、排序并恢复置顶后才允许裁剪。 */
+    public static void mergeForRanking(List<ChannelGroup> groups, List<Candidate> pool,
+            Map<String, List<String>> blacklist, long now) {
+        merge(groups, pool, 0, blacklist, now);
     }
 
 }

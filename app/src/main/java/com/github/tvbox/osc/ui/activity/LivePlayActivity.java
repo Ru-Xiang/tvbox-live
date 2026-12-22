@@ -2493,7 +2493,7 @@ public class LivePlayActivity extends AppCompatActivity {
         incident.beforeFailure(attempts, failure, this::commitFailure);
         String stable = speedTestEngine.history().lastStable(sampleNetwork, routeKey);
         double impact = attempts.failed(currentPlayUrl, failure,
-                speedTestEngine.rating(sampleNetwork, currentPlayUrl, feedback()).score,
+                speedTestEngine.rating(sampleNetwork, PlaybackRoute.probeAddress(logicalSource(), currentPlayUrl), feedback()).score,
                 currentPlayUrl.equals(stable), SystemClock.elapsedRealtime());
         PlaybackWindow.Sample scaled = sample == null ? null : sample.withImpact(impact);
         if (failure == PlaybackFailure.NETWORK) incident.defer(currentPlayUrl, scaled, System.currentTimeMillis());
@@ -3745,6 +3745,18 @@ public class LivePlayActivity extends AppCompatActivity {
                                     }
                                     ToastUtil.show(this, "已删除该线路并加入黑名单");
                                     if (channel.getSourceCount() == 0) {
+                                        if (playingRemoved && catchup == null) {
+                                            finishWindow();
+                                            incident.discard();
+                                            session.stop(false);
+                                            waitingForNetwork = false;
+                                            stopAttempt();
+                                            if (exoPlayer != null) exoPlayer.clearMediaItems();
+                                            LiveChannel.setPlayingHint(null, null);
+                                            route = null;
+                                            currentPlayUrl = null;
+                                            showLoading(false);
+                                        }
                                         ToastUtil.show(this, "该频道已无可用线路");
                                     } else if (playingRemoved) {
                                         // 正在播放的线路被删除，切到当前索引指向的线路；
@@ -4228,7 +4240,7 @@ public class LivePlayActivity extends AppCompatActivity {
     private String activeTransport(LiveChannel ch) {
         String logical = ch.getCurrentSourceUrl();
         return route != null && route.source.equals(logical) && ch.getKey().equals(routeKey)
-                ? route.url : logical;
+                ? PlaybackRoute.probeAddress(route.source, route.url) : logical;
     }
 
     private String logicalSource() {

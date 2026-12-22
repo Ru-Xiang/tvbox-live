@@ -123,4 +123,26 @@ public class TransportIntegrationTest {
         r.setVariation(0.9);
         assertTrue(StreamQualityScorer.score(r) < smooth);
     }
+
+    @Test public void oneHourRefreshOverridesLegacyReuseAndPreservesProxyHeaders() {
+        SpeedRound round = new SpeedRound(true, BASE, 1, 1);
+        SpeedTestResult prior = result(HTTP, true, WIFI);
+        assertTrue(round.reusable(prior, NOW + 3599999, false));
+        assertFalse(round.reusable(prior, NOW + 3600000, false));
+        String source = UDP + "|User-Agent=TV";
+        PlaybackRoute proxy = PlaybackRoute.choose(Collections.singletonList(source), null, false,
+                true, BASE, Collections.singleton(UDP), u -> false);
+        assertEquals(round.targets(source).get(1), PlaybackRoute.probeAddress(source, proxy.url));
+    }
+
+    @Test public void nativeVerificationClearsOnlyItsOwnProbe() {
+        ProbeCache cache = new ProbeCache(4, () -> WIFI);
+        String relay = SpeedRound.targets(UDP,true,BASE).get(1);
+        cache.put(UDP,result(UDP,false,WIFI));
+        cache.put(relay,result(relay,false,WIFI));
+        cache.remove(UDP);
+        assertNull(cache.get(UDP));
+        assertFalse(cache.get(relay).isAvailable());
+    }
+
 }

@@ -140,7 +140,7 @@ public final class NetworkDiagnosis extends Worker {
                 if (isStopped() || network != CIRCUIT.generation()) return Result.failure();
                 if (ok) {
                     SpeedTestEngine speed = SpeedTestEngine.getInstance();
-                    SpeedTestResult metric = speed.getCachedResult(ep.nativeUrl());
+                    SpeedTestResult metric = speed.transportResult(ep.nativeUrl());
                     if (metric != null && !metric.isAvailable()) speed.recoveredByDiscovery(metric);
                     ProgramInfo program = probe.program(ep.nativeUrl());
                     text.append(" ").append(program.description());

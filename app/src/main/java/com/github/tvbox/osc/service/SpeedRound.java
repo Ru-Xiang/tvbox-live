@@ -2,6 +2,7 @@ package com.github.tvbox.osc.service;
 
 import com.github.tvbox.osc.bean.SpeedTestResult;
 import com.github.tvbox.osc.player.MulticastEndpoint;
+import com.github.tvbox.osc.player.PlaybackRoute;
 import com.github.tvbox.osc.util.StreamUrl;
 import java.util.Collections;
 import java.util.HashSet;
@@ -41,11 +42,9 @@ final class SpeedRound {
         }
         List<String> routes = plan.routes(base);
         // 保留代理请求头。原生套接字不使用 HTTP 头。
-        int suffix = source.indexOf('|');
-        if (suffix >= 0 && !routes.isEmpty()) {
+        if (!routes.isEmpty()) {
             int last = routes.size() - 1;
-            if (routes.get(last).startsWith("http"))
-                routes.set(last, routes.get(last) + source.substring(suffix));
+            routes.set(last, PlaybackRoute.probeAddress(source, routes.get(last)));
         }
         return routes;
     }

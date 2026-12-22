@@ -43,4 +43,17 @@ public class DiscoveryIntegrationTest {
         assertEquals(UDP,MulticastHistory.extract("G","News","http://router:4022/udp/239.3.2.1:1234|User-Agent=TV").url);
         assertEquals(UDP,MulticastHistory.extract("G","News",UDP+"|catchup=append").url);
     }
+
+    @Test public void fullSubscriptionDoesNotDiscardFasterDiscoveryBeforeRanking() {
+        ChannelGroup group = new ChannelGroup("G");
+        LiveChannel news = new LiveChannel("News","G");
+        for (int i=0; i<5; i++) news.addSourceUrl("https://test.example/" + i);
+        group.addChannelRef(news);
+        Candidate.mergeForRanking(Collections.singletonList(group),
+                Collections.singletonList(candidate("News",UDP)), Collections.emptyMap(),NOW);
+        assertEquals(6,news.getSourceCount());
+        news.sortSourcesByScores(Arrays.asList(10,20,30,40,50,99));
+        assertEquals(UDP,news.getSourceUrls().get(0));
+    }
+
 }
