@@ -176,7 +176,23 @@ public class LiveSettingsActivity extends AppCompatActivity {
     }
 
     private void initViews() {
+        CheckBox incremental = findViewById(R.id.cb_speed_incremental);
+        incremental.setChecked(Hawk.get(HawkConfig.SPEED_INCREMENTAL, true));
+        incremental.setOnCheckedChangeListener((button, checked) ->
+                Hawk.put(HawkConfig.SPEED_INCREMENTAL, checked));
         playbackFeedback = findViewById(R.id.cb_playback_feedback);
+        findViewById(R.id.btn_clear_playback_history).setOnClickListener(v -> {
+            String network = NetworkDefaults.metricKey();
+            new AlertDialog.Builder(this)
+                    .setTitle("清除当前网络的播放评分")
+                    .setMessage("只清除本网络的实播统计，保留测速结果、置顶和黑名单。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("清除", (dialog, which) -> channelManager.clearPlayback(network,
+                            ok -> runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed())
+                                    ToastUtil.show(this, ok ? "播放评分已清除" : "清除失败，请重试");
+                            }))).show();
+        });
         stallRecovery = findViewById(R.id.cb_stall_recovery);
         region = findViewById(R.id.iptv_region);
         isp = findViewById(R.id.iptv_isp);

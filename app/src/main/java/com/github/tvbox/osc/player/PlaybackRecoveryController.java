@@ -188,4 +188,15 @@ public final class PlaybackRecoveryController {
         tasks.put(timer, guarded);
         scheduler.post(guarded, delay);
     }
+
+    /** 仅真实连接代次变化可唤醒失败终态；普通网络通知不能重置预算。 */
+    public boolean restartAfterFailure(long connection, boolean connected) {
+        return state == State.FAILED && connected && !attempts.sameConnection(connection);
+    }
+
+    public long liveTimeout(long now, int configured, boolean restoring, boolean reconnect) {
+        int seconds = reconnect && configured > 0 ? Math.max(15, configured) : configured;
+        return launchTimeout(now, seconds, restoring || reconnect);
+    }
+
 }

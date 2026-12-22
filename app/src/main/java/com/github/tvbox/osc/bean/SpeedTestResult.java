@@ -6,7 +6,22 @@ import java.io.Serializable;
  * 测速结果数据模型
  * 记录单个播放源的测速信息
  */
-public class SpeedTestResult implements Serializable {
+public class SpeedTestResult implements Serializable, Cloneable {
+    private String metricNetwork;
+    public String getMetricNetwork() { return metricNetwork; }
+    public void setMetricNetwork(String value) { metricNetwork = value; }
+
+    /** 实测时间不随增量命中而刷新；字段仅含不可变值。 */
+    public SpeedTestResult forRound(long now) {
+        try {
+            SpeedTestResult copy = (SpeedTestResult) super.clone();
+            copy.measuredTime = getMeasuredTime();
+            copy.testTime = now;
+            return copy;
+        } catch (CloneNotSupportedException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
 
     /** 测试的URL */
     private String url;

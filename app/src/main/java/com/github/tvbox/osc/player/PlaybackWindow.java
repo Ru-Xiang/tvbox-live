@@ -132,4 +132,14 @@ public final class PlaybackWindow {
     private Sample sample(End end) {
         return new Sample(startup, played, stalled, stalls, end, 1);
     }
+    /** 画像补全时抛弃旧窗口，已在播放的线路不重复计入首帧或建连耗时。 */
+    public static PlaybackWindow rebind(long now, boolean playing) {
+        PlaybackWindow next = new PlaybackWindow(now);
+        if (playing) {
+            next.playing(now);
+            next.startup = -1;
+        }
+        return next;
+    }
+
 }

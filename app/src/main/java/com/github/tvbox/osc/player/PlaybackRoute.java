@@ -164,4 +164,32 @@ public final class PlaybackRoute {
     private static MulticastEndpoint endpointOf(String source) {
         return MulticastEndpoint.parse(com.github.tvbox.osc.util.StreamUrl.transportUrl(source));
     }
+
+    /** 列表、删除与测速收尾只比较原订阅地址。 */
+    public static String logical(PlaybackRoute route, String playing) {
+        return route != null && route.url.equals(playing) ? route.source : playing;
+    }
+
+    public static Quality priority(boolean retry, boolean byQuality, PlaybackAttempts attempts, Quality scores) {
+        if (retry) return attempts::retryPriority;
+        // 纯速度模式沿用测速排好的顺序，同一传输层级内不再按评分覆盖。
+        return byQuality ? scores : url -> 0;
+    }
+
+    public boolean canRetryStable(PlaybackFailure reason) {
+        return endpointOf(source) == null && (reason == PlaybackFailure.NETWORK
+                || reason == PlaybackFailure.TEMPORARY || reason == PlaybackFailure.HTTP_TEMPORARY);
+    }
+
+    public static boolean blacklisted(boolean enabled, boolean audio, boolean marked) {
+        return enabled && !audio && marked;
+    }
+
+    /** 判断实际在播线路是否仍属于本频道，不能将动态生成的代理地址与订阅串直接比较。 */
+    public static boolean retained(PlaybackRoute route, String playing, List<String> subscription, List<String> display) {
+        String logical = logical(route, playing);
+        return logical != null && (subscription != null && subscription.contains(logical)
+                || display != null && display.contains(logical));
+    }
+
 }

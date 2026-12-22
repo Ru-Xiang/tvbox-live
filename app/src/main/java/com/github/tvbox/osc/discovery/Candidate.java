@@ -113,4 +113,26 @@ public final class Candidate {
         if (urls != null) for (String url : urls) if (value.equals(canonical(url))) return true;
         return false;
     }
+
+    /** 同时保留暂时隐藏的订阅和发现频道，避免测速线程修改源库。 */
+    public static ArrayList<LiveChannel> speedSnapshot(List<ChannelGroup> raw, List<Candidate> pool,
+            Map<String, List<String>> blacklist, long now) {
+        ArrayList<ChannelGroup> groups = new ArrayList<>();
+        for (ChannelGroup source : new ArrayList<>(raw)) {
+            ChannelGroup copy = new ChannelGroup(source.getGroupName());
+            for (LiveChannel channel : source.snapshotChannels()) {
+                LiveChannel row = channel.displayCopy();
+                List<String> blocked = blacklist.get(row.getKey());
+                if (blocked != null) for (String url : new ArrayList<>(row.getSourceUrls()))
+                    if (contains(blocked, canonical(url))) row.removeSource(url);
+                copy.addChannelRef(row);
+            }
+            groups.add(copy);
+        }
+        merge(groups, pool, 0, blacklist, now);
+        ArrayList<LiveChannel> result = new ArrayList<>();
+        for (ChannelGroup group : groups) result.addAll(group.getChannels());
+        return result;
+    }
+
 }

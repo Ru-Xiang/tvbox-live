@@ -26,6 +26,7 @@ public final class MulticastHistory {
     }
 
     static Candidate extract(String group, String name, String url) {
+        url = com.github.tvbox.osc.util.StreamUrl.transportUrl(url);
         MulticastEndpoint ep = MulticastEndpoint.parse(url);
         if (ep == null) ep = MulticastEndpoint.fromRelay(url);
         if (ep == null || group == null || name == null) return null;

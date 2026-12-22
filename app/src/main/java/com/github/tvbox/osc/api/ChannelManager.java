@@ -569,7 +569,7 @@ public class ChannelManager {
         if (callback == null) return;
         ArrayList<LiveChannel> channels;
         try {
-            channels = getAllChannelsFlat();
+            channels = speedSnapshot();
         } catch (Throwable t) {
             Timber.w(t, "汇总待测速频道失败，回退为空列表");
             channels = new ArrayList<>();
@@ -649,7 +649,7 @@ public class ChannelManager {
                     } else {
                         notifyProgressSafely(callback, "没有找到新线路，测速现有线路...");
                     }
-                    notifySingleReady(callback, resolved);
+                    notifySingleReady(callback, speedTarget(target, resolved));
                 }
 
                 @Override
@@ -665,7 +665,7 @@ public class ChannelManager {
                     }
                     Timber.w("为频道 %s 查找更多线路时拉源失败，测速现有线路: %s", name, errorMsg);
                     notifyProgressSafely(callback, "获取直播源失败，测速现有线路...");
-                    notifySingleReady(callback, resolveRawChannelLocked(target));
+                    notifySingleReady(callback, speedTarget(target, resolveRawChannelLocked(target)));
                 }
 
                 @Override
@@ -680,7 +680,7 @@ public class ChannelManager {
             });
         } catch (Throwable t) {
             Timber.w(t, "启动查找更多线路失败");
-            notifySingleReady(callback, resolveRawChannelLocked(target));
+            notifySingleReady(callback, speedTarget(target, resolveRawChannelLocked(target)));
         }
     }
 
@@ -1516,6 +1516,10 @@ public class ChannelManager {
                 }
                 Candidate.merge(display, discovered, Hawk.get(HawkConfig.IPTV_URLS_LIMIT, HawkConfig.DEFAULT_URLS_LIMIT),
                         sourceBlacklist, System.currentTimeMillis());
+                if (Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true)) reorderGroups(display, null);
+                for (ChannelGroup group : display) for (LiveChannel row : group.getChannels()) {
+                    applySourcePrefs(row);
+                }
             }
             for (int i = 0; i < display.size(); i++) {
                 display.get(i).setGroupIndex(i);
@@ -1829,7 +1833,10 @@ public class ChannelManager {
     /** @param only 只重排这些频道（按对象身份）；null 表示全部频道 */
     private synchronized void reorderRawByCachedResults(java.util.Set<LiveChannel> only) {
         if (!Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true)) return;
-        List<ChannelGroup> groups = rawGroups;
+        reorderGroups(rawGroups, only);
+    }
+
+    private void reorderGroups(List<ChannelGroup> groups, java.util.Set<LiveChannel> only) {
         if (groups == null) return;
         final boolean byScore = isSortByScore();
         final long roundStart = currentRoundStart();
@@ -1992,7 +1999,7 @@ public class ChannelManager {
         // 测速期间 rawGroups 被刷新整体替换：测速引擎的剔除/测速值/排序作用在已被丢弃的旧对象上，
         // 这里按 URL 对当前列表补做一遍（与引擎同一规则），否则失败线路留在列表里、速度不显示
         final boolean swapped = roundStart > 0 && rawReplacedAt > roundStart;
-        if (swapped) {
+        if (swapped || !discovered.isEmpty()) {
             applyRoundResultsByUrl(roundStart);
         } else {
             // 未被替换：引擎可能已把用户置顶的线路当作不可用删掉，按 URL 补回
@@ -2057,7 +2064,7 @@ public class ChannelManager {
         // 测速期间列表被刷新整体替换：引擎的剔除/测速值作用在旧对象上，按 URL 对当前列表补做
         // （以本轮起点为界，只有本轮测到的线路参与）
         final boolean swapped = rawReplacedAt > partialStart;
-        if (swapped) {
+        if (swapped || !discovered.isEmpty()) {
             // 只作用于本轮测到的频道：共享同一线路的其它频道不能被这一两条线路的结果改写
             applyRoundResultsByUrl(partialStart, tested);
         } else {
@@ -2928,8 +2935,8 @@ public class ChannelManager {
                 for (LiveChannel c : g.getChannels()) {
                     for (String url : c.getSourceUrls()) {
                         if (isSourceBlacklisted(c, url)) continue;
-                        for (String target : java.util.Collections.singletonList(url)) {
-                            SpeedTestResult old = speedTestEngine.getCachedResult(target);
+                        for (String target : speedTestEngine.probeTargets(url)) {
+                            SpeedTestResult old = speedTestEngine.transportResult(target);
                             if (old != null && !old.isAvailable()) results.put(target, old);
                         }
                     }
@@ -2944,6 +2951,35 @@ public class ChannelManager {
         ioExecutor.execute(() -> {
             com.github.tvbox.osc.service.PlaybackHistory history = speedTestEngine.history();
             history.persist(database.channelDao(), history.record(network, url, sample, System.currentTimeMillis()));
+        });
+    }
+
+
+    /** 测速保留原库中暂时隐藏的频道，发现线路只加入副本，不污染订阅表。 */
+    private ArrayList<LiveChannel> speedSnapshot() {
+        List<Candidate> pool = discovered;
+        if (pool.isEmpty()) return getAllChannelsFlat();
+        return Candidate.speedSnapshot(rawGroups, pool, sourceBlacklist, System.currentTimeMillis());
+    }
+
+    private LiveChannel speedTarget(LiveChannel target, LiveChannel raw) {
+        if (discovered.isEmpty()) return raw;
+        String key = (raw != null ? raw : target).getKey();
+        for (LiveChannel row : speedSnapshot()) if (key.equals(row.getKey())) return row;
+        return raw;
+    }
+
+    public interface PlaybackCleared { void accept(boolean ok); }
+
+    public void clearPlayback(String network, PlaybackCleared callback) {
+        ioExecutor.execute(() -> {
+            try {
+                speedTestEngine.history().clearNetwork(database.channelDao(), network);
+                callback.accept(true);
+            } catch (RuntimeException e) {
+                Timber.w(e, "清除当前网络播放评分失败");
+                callback.accept(false);
+            }
         });
     }
 

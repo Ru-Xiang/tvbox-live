@@ -157,7 +157,7 @@ public final class DiscoveryWorker extends Worker {
         Collections.shuffle(failed);
         for (String url : failed) {
             if (checks.size() >= 12) break;
-            if (now - history.get(url).getTestTime() < TimeUnit.MINUTES.toMillis(10)) continue;
+            if (now - history.get(url).getMeasuredTime() < TimeUnit.MINUTES.toMillis(10)) continue;
             submit(checks, url, url);
         }
         for (Candidate c : queue) submit(checks, c.url, c.origin);

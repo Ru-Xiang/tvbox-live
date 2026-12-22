@@ -157,7 +157,7 @@ public final class NetworkDefaults {
         }
         if (!old.metricKey.equals(next.metricKey) || old.automatic != next.automatic) {
             // 物理连接变化由 NetworkDiagnosis 处理。地区识别只更新统计分区。
-            com.github.tvbox.osc.service.SpeedTestEngine.getInstance().cancel();
+            com.github.tvbox.osc.service.SpeedTestEngine.getInstance().profileResolved(old.metricKey, next.metricKey);
             Hawk.delete(NetworkDiagnosis.REPORT);
             ChannelManager.getInstance(App.getInstance()).reloadDiscovery();
         }

@@ -1,100 +1,69 @@
 package com.github.tvbox.osc.service;
 
 import com.github.tvbox.osc.bean.SpeedTestResult;
-import com.github.tvbox.osc.discovery.NetworkDefaults;
-import com.github.tvbox.osc.discovery.Probe;
-import com.github.tvbox.osc.player.MulticastCircuit;
 import com.github.tvbox.osc.player.MulticastEndpoint;
-import com.github.tvbox.osc.util.HawkConfig;
-import com.github.tvbox.osc.util.StreamQualityScorer;
-import com.orhanobut.hawk.Hawk;
-import java.io.*;
-import java.util.*;
-import java.util.concurrent.*;
+import com.github.tvbox.osc.util.StreamUrl;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
-/** 一轮探测独占取消域。工作线程不接触频道和数据库，协调线程只发布本轮最终结果。 */
-final class SpeedRound implements Closeable {
-    final String network = NetworkDefaults.metricKey();
-    final long generation = MulticastCircuit.NETWORK.generation();
-    final SpeedPlan plan = new SpeedPlan(Hawk.get(HawkConfig.NATIVE_MULTICAST, true), Hawk.get(HawkConfig.UDPXY_BASE, ""));
-    final int interval = Hawk.get(HawkConfig.SPEED_TEST_INTERVAL, HawkConfig.DEFAULT_SPEED_TEST_INTERVAL);
-    final Map<String, SpeedTestResult> results = new LinkedHashMap<>();
-    private final Probe probe = new Probe(plan.nativeEnabled, plan.proxy);
-    private final int concurrency = Math.max(1, Math.min(5, Hawk.get(HawkConfig.SPEED_TEST_CONCURRENCY, 5)));
-    private final int timeout = Math.max(2, Math.min(30, Hawk.get(HawkConfig.SPEED_TEST_TIMEOUT, 5)));
-    private final int retries = Math.max(0, Math.min(3, Hawk.get(HawkConfig.SPEED_TEST_RETRY, 1)));
-    private final int minimum = Hawk.get(HawkConfig.SPEED_MIN_THRESHOLD, HawkConfig.DEFAULT_SPEED_MIN_THRESHOLD);
-    private final int latency = Hawk.get(HawkConfig.SPEED_TEST_MAX_LATENCY, HawkConfig.DEFAULT_SPEED_TEST_MAX_LATENCY);
-    private final SpeedTestEngine.SpeedTestCallback callback;
-    private final ExecutorService groups = Executors.newSingleThreadExecutor();
-    private volatile boolean cancelled;
-    int completed, total, skipped;
+/** 由主线测速线程池执行。一次物理探测可供多个频道使用。 */
+final class SpeedRound {
+    private final SpeedPlan plan;
+    private final Set<String> scheduled = new HashSet<>();
+    final long generation;
+    private final int hours;
 
-    SpeedRound(SpeedTestEngine.SpeedTestCallback callback) { this.callback = callback; }
-
-    boolean current() {
-        return !cancelled && generation == MulticastCircuit.NETWORK.generation()
-                && network.equals(NetworkDefaults.metricKey());
+    SpeedRound(boolean direct, String proxy, long generation, int hours) {
+        plan = new SpeedPlan(direct, proxy);
+        this.generation = generation;
+        this.hours = hours;
     }
 
-    void execute(List<String> urls, boolean force) throws Exception {
-        phase(urls, false);
-        if (!current()) return;
-        Set<String> finalists = plan.finalists(results, force);
-        phase(finalists, true);
+    static List<String> targets(String source, boolean direct, String proxy) {
+        return targets(source, new SpeedPlan(direct, proxy));
     }
 
-    private void phase(Collection<String> urls, boolean detail) throws Exception {
-        if (urls.isEmpty() || !current()) return;
-        completed = 0;
-        total = urls.size();
-        ExecutorService web = Executors.newFixedThreadPool(Math.min(concurrency, detail ? 3 : 5));
-        try {
-            BlockingQueue<Future<SpeedTestResult>> queue = new LinkedBlockingQueue<>();
-            CompletionService<SpeedTestResult> http = new ExecutorCompletionService<>(web, queue);
-            CompletionService<SpeedTestResult> udp = new ExecutorCompletionService<>(groups, queue);
-            for (String url : urls) {
-                if (!current()) return;
-                boolean group = MulticastEndpoint.parse(url) != null;
-                (group ? udp : http).submit(() -> measure(url, detail, group));
-            }
-            int pending = urls.size();
-            while (pending > 0 && current()) {
-                Future<SpeedTestResult> future = queue.poll(150, TimeUnit.MILLISECONDS);
-                if (future == null) continue;
-                pending--;
-                SpeedTestResult r = future.get();
-                if (!current()) return;
-                completed++;
-                if (r == null) skipped++;
-                else results.put(r.getUrl(), r);
-                if (callback != null) {
-                    String label = (detail ? "精测 " : "初筛 ") + (r == null ? "跳过组播" : r.getChannelName());
-                    if (r != null) callback.onItemComplete(r, completed, total);
-                    callback.onProgress(completed, total, label);
-                }
-            }
-        } finally { web.shutdownNow(); }
-    }
+    List<String> targets(String source) { return targets(source, plan); }
 
-    private SpeedTestResult measure(String url, boolean detail, boolean group) throws IOException {
-        if (!current()) return null;
-        SpeedTestResult r = probe.measure(url, url, plan.names.get(url), detail ? timeout * 1000 : 2000,
-                detail, minimum, latency);
-        // 浅测超时需要保留类型，只有精测在独立预算内重试。
-        for (int i = 0; detail && !group && i < retries && current() && r != null && r.isTimeoutFailure(); i++) {
-            r = probe.measure(url, url, plan.names.get(url), timeout * 1000, true, minimum, latency);
-            if (r != null) {
-                r.setRetried(true);
-                StreamQualityScorer.score(r, latency);
+    private static List<String> targets(String source, SpeedPlan plan) {
+        String base = StreamUrl.transportUrl(source);
+        if (MulticastEndpoint.parse(base) == null) {
+            // SSM 和单播端口仍走主线数据源。仅代理模式须保留主线改写。
+            if (com.github.tvbox.osc.util.MulticastUrl.isMulticast(base) && !plan.proxy.isEmpty()) {
+                String group = com.github.tvbox.osc.util.MulticastUrl.groupAndPort(base);
+                if (group != null && !group.startsWith(":"))
+                    return Collections.singletonList(plan.proxy + (base.regionMatches(true, 0, "rtp", 0, 3)
+                            ? "/rtp/" : "/udp/") + group);
             }
+            return Collections.singletonList(source);
         }
-        return r;
+        List<String> routes = plan.routes(base);
+        // 保留代理请求头。原生套接字不使用 HTTP 头。
+        int suffix = source.indexOf('|');
+        if (suffix >= 0 && !routes.isEmpty()) {
+            int last = routes.size() - 1;
+            if (routes.get(last).startsWith("http"))
+                routes.set(last, routes.get(last) + source.substring(suffix));
+        }
+        return routes;
     }
 
-    @Override public void close() {
-        cancelled = true;
-        probe.close();
-        groups.shutdownNow();
+    boolean schedule(String url) { return scheduled.add(StreamUrl.withoutMeta(url)); }
+
+    boolean reusable(SpeedTestResult old, long now, boolean force) {
+        return !force && old != null && !SpeedTestEngine.UNTESTABLE.equals(old.getFailureType())
+                && !SpeedPlan.due(old, now, hours);
+    }
+
+    static String key(String network, String url) {
+        return SpeedTestEngine.key(network, StreamUrl.withoutMeta(url));
+    }
+
+    static void record(SpeedTestResult result, SpeedTestResult previous, String network) {
+        result.setMetricNetwork(network);
+        int prior = previous == null ? 0 : previous.getFailureStreak();
+        result.setFailureStreak(result.isAvailable() ? 0 : Math.min(8, prior + 1));
     }
 }

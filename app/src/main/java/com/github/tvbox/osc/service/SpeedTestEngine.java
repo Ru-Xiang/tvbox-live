@@ -4,6 +4,10 @@ import com.github.tvbox.osc.App;
 import com.github.tvbox.osc.api.ChannelManager;
 import com.github.tvbox.osc.bean.LiveChannel;
 import com.github.tvbox.osc.bean.SpeedTestResult;
+import com.github.tvbox.osc.discovery.NetworkDefaults;
+import com.github.tvbox.osc.player.MulticastCircuit;
+import com.github.tvbox.osc.player.MulticastEndpoint;
+import com.github.tvbox.osc.util.MulticastUrl;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.LineQuality;
 import com.github.tvbox.osc.util.MediaClock;
@@ -126,8 +130,15 @@ public class SpeedTestEngine {
          * "周期性打开时提示测速"也会被一次单频道测速压下去。
          */
         final boolean partial;
+        final SpeedRound probes = new SpeedRound(MulticastUrl.directEnabled(),
+                MulticastUrl.udpxy(), MulticastCircuit.NETWORK.generation(),
+                Hawk.get(HawkConfig.SPEED_TEST_INTERVAL, HawkConfig.DEFAULT_SPEED_TEST_INTERVAL));
+        final boolean force;
+        volatile String network = NetworkDefaults.metricKey();
+        boolean stale() { return probes.generation != MulticastCircuit.NETWORK.generation(); }
 
-        Round(SpeedTestCallback callback, boolean partial) {
+        Round(SpeedTestCallback callback, boolean partial, boolean force) {
+            this.force = force;
             this.callback = callback;
             this.partial = partial;
         }
@@ -149,41 +160,7 @@ public class SpeedTestEngine {
      * 测速结果缓存（LRU，按访问顺序淘汰最久未用项）。
      * 相比无界 Map，可避免超大订阅源多轮测速后内存持续攀升。
      */
-    private final java.util.Map<String, SpeedTestResult> resultCache =
-            java.util.Collections.synchronizedMap(
-                    new java.util.LinkedHashMap<String, SpeedTestResult>(256, 0.75f, true) {
-                        @Override
-                        protected boolean removeEldestEntry(
-                                java.util.Map.Entry<String, SpeedTestResult> eldest) {
-                            return size() > MAX_RESULT_CACHE;
-                        }
-
-                        // 键去掉回看元数据（1.3.0 起线路串可能带 |catchup=...）：同一条线路补上/改了回看模板，
-                        // 测速结果、HLS 嗅探标记仍然对得上；旧版缓存在加载时经 put 自动迁移
-                        @Override
-                        public SpeedTestResult get(Object key) {
-                            return super.get(norm(key));
-                        }
-
-                        @Override
-                        public SpeedTestResult put(String key, SpeedTestResult value) {
-                            return super.put(StreamUrl.withoutMeta(key), value);
-                        }
-
-                        @Override
-                        public SpeedTestResult remove(Object key) {
-                            return super.remove(norm(key));
-                        }
-
-                        @Override
-                        public boolean containsKey(Object key) {
-                            return super.containsKey(norm(key));
-                        }
-
-                        private Object norm(Object key) {
-                            return key instanceof String ? StreamUrl.withoutMeta((String) key) : key;
-                        }
-                    });
+    private final ProbeCache resultCache = new ProbeCache(MAX_RESULT_CACHE, NetworkDefaults::metricKey);
 
     /** 上次持久化时间戳（节流控制） */
     private volatile long lastPersistTime = 0;
@@ -369,7 +346,14 @@ public class SpeedTestEngine {
                 if (url == null || url.isEmpty()) continue;
                 String name = compact ? optStr(o, "n") : optStr(o, "channelName");
                 SpeedTestResult r = new SpeedTestResult(url, name != null ? name : "");
-                r.setDetailed(true);
+                String network = o.optString("net", "");
+                // 旧缓存无法确定网络及代理归属，首次升级后重新测量。
+                if (network.isEmpty() || network.startsWith("session:")) continue;
+                r.setMetricNetwork(network);
+                r.setFailureStreak(o.optInt("fs", 0));
+                r.setSegments(o.optInt("samples", 0), o.optInt("passed", 0));
+                if (o.has("cv")) r.setVariation(o.optDouble("cv", 0));
+                r.setDetailed(o.optBoolean("detail", true));
                 r.setSpeed(o.optDouble(compact ? "s" : "speed", 0));
                 // 缺字段按"未知延迟"(-1) 处理，而不是 0（0 现在表示同毫秒内响应，评分满分）
                 r.setLatency(o.optLong(compact ? "l" : "latency", -1));
@@ -426,7 +410,7 @@ public class SpeedTestEngine {
             // synchronizedMap 的迭代需显式加锁，避免并发写入时 ConcurrentModificationException
             List<SpeedTestResult> list;
             synchronized (resultCache) {
-                list = new ArrayList<>(resultCache.values());
+                list = resultCache.values();
             }
             // 排序只用于超限时保留最新，未超限时可跳过，省掉一次全量排序。
             // 上限（3000）大于单轮线路上限（2000），按 testTime 保留最新即可保证最近一整轮完整落盘
@@ -443,6 +427,15 @@ public class SpeedTestEngine {
                 if (r == null || r.getUrl() == null) continue;
                 // 短键名 + 省略默认值：3000 条结果要整体写进 SharedPreferences，体积直接影响冷启动内存
                 JSONObject o = new JSONObject();
+                if (r.getMetricNetwork() == null || r.getMetricNetwork().startsWith("session:")) continue;
+                o.put("net", r.getMetricNetwork());
+                if (r.getFailureStreak() > 0) o.put("fs", r.getFailureStreak());
+                if (!r.isDetailed()) o.put("detail", false);
+                if (r.getSamples() > 0) {
+                    o.put("samples", r.getSamples());
+                    o.put("passed", r.getPassed());
+                }
+                if (r.getVariation() != null) o.put("cv", r.getVariation());
                 o.put("u", r.getUrl());
                 if (r.getChannelName() != null) o.put("n", r.getChannelName());
                 if (r.getSpeed() != 0) o.put("s", Math.round(r.getSpeed() * 10) / 10.0);
@@ -523,7 +516,11 @@ public class SpeedTestEngine {
      *                也不做断网判定（见 Round#partial）
      */
     public void testChannels(List<LiveChannel> channels, SpeedTestCallback callback, boolean partial) {
-        final Round round = new Round(callback, partial);
+        testChannels(channels, callback, partial, partial || !Hawk.get(HawkConfig.SPEED_INCREMENTAL, true));
+    }
+
+    public void testChannels(List<LiveChannel> channels, SpeedTestCallback callback, boolean partial, boolean force) {
+        final Round round = new Round(callback, partial, force);
         final Round prev;
         // 同步登记新一轮：调用返回后 isRunning() 立即为 true（Service / EPG 延迟加载依赖这一点），
         // 且旧一轮收尾时发现自己已不是 currentRound，不会清除运行标记
@@ -773,21 +770,23 @@ public class SpeedTestEngine {
             int testable = 0;
             ChannelTracker tracker = trackers.get(channel);
             for (int i = 0; i < size; i++) {
-                String url = sourceUrls.get(i);
-                if (url != null && !url.isEmpty()) {
-                    // RTSP / RTMP / 组播直连现在会真正探测（每条约 3–4 秒），同样计入配额
-                    if (ProtocolFilter.isSpeedTestable(url) || StreamProbe.canProbe(url)) {
-                        if (testable >= perChannel) continue;
-                        testable++;
-                    }
+                String logical = sourceUrls.get(i);
+                if (logical == null || logical.isEmpty()) continue;
+                if (testable >= perChannel) break;
+                boolean admitted = false;
+                for (String url : round.probes.targets(logical)) {
+                    if (!round.probes.schedule(url)) continue;
                     if (tracker == null) {
                         tracker = new ChannelTracker();
                         trackers.put(channel, tracker);
                     }
                     tracker.remaining.incrementAndGet();
                     tracker.verifyPending++;
-                    tasks.add(new SpeedTestTask(channel, url, i, tracker));
+                    tasks.add(new SpeedTestTask(channel, logical, url, i, tracker));
+                    admitted = true;
                 }
+                // 同一逻辑源的原生与代理必须一起纳入配额。
+                if (admitted) testable++;
             }
         }
         final int channelTotal = trackers.size();
@@ -884,6 +883,10 @@ public class SpeedTestEngine {
             /** 一条线路测完（验证未通过，或实测结束）后的统一收尾：评分、写缓存与频道、进度与逐频道回调 */
             final class Finisher {
                 void finish(SpeedTestTask task, SpeedTestResult result) {
+                    finish(task, result, false);
+                }
+
+                void finish(SpeedTestTask task, SpeedTestResult result, boolean cached) {
                     // 本轮已取消/被顶替：结果不再写入缓存与频道。
                     // 收尾时线程池会被 shutdownNow 中断，被中断的请求会被误判为失败，
                     // 若写入缓存会让新一轮/线路过滤把好线路当成不可用
@@ -894,23 +897,31 @@ public class SpeedTestEngine {
                         result.setMeasuredTime(result.getTestTime());
                     }
                     // 沿用的结果不再与上次平滑（就是上次的值）
-                    if (result.getMeasuredTime() == result.getTestTime()) {
+                    if (!cached && result.getMeasuredTime() == result.getTestTime()) {
                         smoothWithPrevious(result, resultCache.get(task.url));
                     }
-                    try { StreamQualityScorer.score(result); } catch (Exception ignore) {}
+                    if (!cached) try { StreamQualityScorer.score(result); } catch (Exception ignore) {}
                     // RTSP 只确认在线、没有速度：评分压到最低的正数——排在所有实测可用线路之后，
                     // 仍在未测 / 不可测速 / 失败线路之前
                     if (isOnlineUnknownSpeed(result)) result.setQualityScore(1);
 
                     synchronized (round) {
                         // 本轮已进入收尾：迟到的结果赶不上排序与本地列表，不再写入
-                        if (cancelled.get() || round.finished) return;
+                        if (cancelled.get() || round.stale() || round.finished) return;
 
                         allResults.add(result);
                         // udpxy 代理忙、没测成：已有旧结果时保留旧结果与速度，不用"不可测速"覆盖
                         final boolean keepPrev = UDPXY_BUSY_MSG.equals(result.getErrorMsg())
                                 && resultCache.get(task.url) != null;
 
+                        if (!keepPrev) {
+                            synchronized (resultCache) {
+                                if (round.stale()) return;
+                                if (cached) result.setMetricNetwork(round.network);
+                                else SpeedRound.record(result, resultCache.get(task.url), round.network);
+                                resultCache.put(task.url, result);
+                            }
+                        }
                         // 更新频道速度信息
                         if (!keepPrev) try {
                             // 与 LiveChannel 的写时复制重排/删除方法同锁（均 synchronized 在频道对象上）。
@@ -920,18 +931,19 @@ public class SpeedTestEngine {
                                 List<Double> sp = task.channel.getSpeeds();
                                 if (urls != null && sp != null) {
                                     int idx = task.sourceIndex;
-                                    if (idx < 0 || idx >= urls.size() || !task.url.equals(urls.get(idx))) {
-                                        idx = urls.indexOf(task.url);
+                                    if (idx < 0 || idx >= urls.size() || !task.logical.equals(urls.get(idx))) {
+                                        idx = urls.indexOf(task.logical);
                                     }
                                     if (idx >= 0 && idx < sp.size()) {
-                                        sp.set(idx, result.getSpeed());
+                                        SpeedTestResult best = getCachedResult(task.logical);
+                                        sp.set(idx, best == null ? 0d : best.getSpeed());
                                     }
                                 }
                             }
                         } catch (Exception ignore) {}
 
                         // 缓存结果并触发增量持久化（中途取消/崩溃也能保留已完成的部分结果）
-                        if (!keepPrev) resultCache.put(task.url, result);
+
                     }
                     try { persistCacheIncremental(); } catch (Exception ignore) {}
 
@@ -964,8 +976,8 @@ public class SpeedTestEngine {
                             List<Double> sp = task.channel.getSpeeds();
                             if (urls != null && sp != null) {
                                 int idx = task.sourceIndex;
-                                if (idx < 0 || idx >= urls.size() || !task.url.equals(urls.get(idx))) {
-                                    idx = urls.indexOf(task.url);
+                                if (idx < 0 || idx >= urls.size() || !task.logical.equals(urls.get(idx))) {
+                                    idx = urls.indexOf(task.logical);
                                 }
                                 if (idx >= 0 && idx < sp.size()) sp.set(idx, 0d);
                             }
@@ -1026,12 +1038,12 @@ public class SpeedTestEngine {
                     if (cancelled.get()) return;
                     ChannelTracker tr = task.tracker;
                     if (checked.isAvailable()) {
-                        boolean forced = isPinnedQuietly(cm, task.channel, task.url)
-                                || LiveChannel.isPlayingUrl(task.channel, task.url);
+                        boolean forced = round.force || MulticastUrl.isMulticast(task.logical) || isPinnedQuietly(cm, task.channel, task.logical)
+                                || LiveChannel.isPlayingUrl(task.channel, task.logical);
                         SpeedTestResult prev = resultCache.get(task.url);
                         // 整轮测速：近期实测过且结果良好的线路，验证能连上后直接沿用上次的速度与倍率，不再实测
                         // （单频道测速是用户主动要求，总是完整实测）
-                        SpeedTestResult reused = round.partial ? null : reuseRecent(prev, checked);
+                        SpeedTestResult reused = round.force ? null : reuseRecent(prev, checked);
                         if (reused != null) {
                             fin.finish(task, reused);
                             synchronized (tr) {
@@ -1236,6 +1248,19 @@ public class SpeedTestEngine {
                         // 单个任务完全隔离：任何异常都不允许扩散到线程池，避免"一个源坏了拖垮整轮测速"
                         try {
                             if (cancelled.get()) return;
+                            if (round.stale()) {
+                                cancelled.set(true);
+                                return;
+                            }
+                            SpeedTestResult prior = resultCache.get(task.url);
+                            if (round.probes.reusable(prior, startTime, round.force)
+                                    && !isPinnedQuietly(cm, task.channel, task.logical)
+                                    && !LiveChannel.isPlayingUrl(task.channel, task.logical)) {
+                                decided = true;
+                                fin.finish(task, prior.forRound(startTime), true);
+                                sched.verifyDone(task.tracker);
+                                return;
+                            }
                             // 已判死的主机：不再逐条等建连超时，延后到末尾按主机复核
                             final String host = hostKeyOf(task.url);
                             if (hosts.isDead(host)) {
@@ -1407,7 +1432,7 @@ public class SpeedTestEngine {
                 // 被新一轮顶替：新一轮会重新测速并重排，这里跳过全量排序/过滤，
                 // 既让本线程尽快结束，也避免与新一轮同时改动频道线路。
                 // 局部轮次疑似网络异常时同样跳过：缓存已回滚，不能再按本轮失败剔除/重排
-                if (!round.superseded && !partialAborted) {
+                if (!round.stale() && !cancelled.get() && !round.superseded && !partialAborted) {
                     // 更新频道的最佳速度/评分/分辨率，并按配置模式排序
                     // （各频道测完时已各自更新过一次；剔除不可用线路后需按剩余线路重算）
                     boolean filterUnavailable = Hawk.get(HawkConfig.SPEED_FILTER_UNAVAILABLE, true);
@@ -1426,7 +1451,7 @@ public class SpeedTestEngine {
 
                 // 只有完整跑完的一轮才记录测速时间：中途取消若也记录，
                 // "周期性打开时提示"会在整个周期内不再提醒，设置页也显示"上次测速: 刚刚"
-                boolean roundCancelled = cancelled.get() || round.superseded;
+                boolean roundCancelled = cancelled.get() || round.superseded || round.stale();
                 if (!roundCancelled && round.partial) {
                     // 局部轮次：不动全局轮次标记，发布本轮快照（起点 + 频道 key + 是否网络异常回滚），
                     // 供 ChannelManager 在本轮回调里按本轮频道持久化
@@ -1591,8 +1616,33 @@ public class SpeedTestEngine {
     /**
      * 获取缓存的测速结果
      */
+    public SpeedTestResult transportResult(String url) {
+        return url == null ? null : resultCache.get(url);
+    }
+
+    public List<String> probeTargets(String source) {
+        return SpeedRound.targets(source, MulticastUrl.directEnabled(), MulticastUrl.udpxy());
+    }
+
+    /** 展示层聚合一个订阅的实测线路。播放器只读取当前传输的独立记录。 */
     public SpeedTestResult getCachedResult(String url) {
-        return resultCache.get(url);
+        if (!MulticastUrl.isMulticast(url)) return transportResult(url);
+        SpeedTestResult best = null;
+        for (String target : probeTargets(url)) {
+            SpeedTestResult r = transportResult(target);
+            if (r != null && (best == null || (r.isAvailable() && !best.isAvailable())
+                    || (r.isAvailable() == best.isAvailable() && r.getTestTime() > best.getTestTime()))) best = r;
+        }
+        return best;
+    }
+
+    /** 同一连接上的临时画像补全，迁移临时结果，正在执行的测速继续使用新分区。 */
+    public void profileResolved(String old, String next) {
+        synchronized (resultCache) {
+            Round round = currentRound;
+            if (round != null && !round.stale() && old.equals(round.network)) round.network = next;
+            resultCache.promote(old, next);
+        }
     }
 
     /**
@@ -1708,6 +1758,8 @@ public class SpeedTestEngine {
         r.setDetailed(true);
         r.setAvailable(true);
         r.setStatus(2);
+        r.setSegments(prev.getSamples(), prev.getPassed());
+        if (prev.getVariation() != null) r.setVariation(prev.getVariation());
         r.setSpeed(prev.getSpeed());
         r.setRealtime(prev.getRealtime());
         r.setLatency(checked.getLatency() >= 0 ? checked.getLatency() : prev.getLatency());
@@ -2060,8 +2112,7 @@ public class SpeedTestEngine {
     private static final java.util.concurrent.Semaphore UDPXY_PERMIT = new java.util.concurrent.Semaphore(1, true);
 
     private static boolean viaUdpxy(String raw) {
-        return com.github.tvbox.osc.util.MulticastUrl.isMulticast(raw)
-                && com.github.tvbox.osc.util.MulticastUrl.udpxy() != null;
+        return MulticastEndpoint.fromRelay(StreamUrl.transportUrl(raw)) != null;
     }
 
     /**
@@ -2103,7 +2154,7 @@ public class SpeedTestEngine {
         result.setDetailed(true);
         result.setStatus(1);
         String url = cleanUrl(urlStr);
-        if (!ProtocolFilter.isSpeedTestable(url)) {
+        if (MulticastUrl.isMulticast(url) || !ProtocolFilter.isSpeedTestable(url)) {
             // RTSP / RTMP / 组播直连：用与播放相同的通道真正探测一次（见 StreamProbe）
             if (StreamProbe.canProbe(urlStr)) {
                 return probeStreamLine(urlStr, channelName, timeoutSeconds, false, connectInfo);
@@ -2302,7 +2353,7 @@ public class SpeedTestEngine {
 
         // 仅 HTTP(S) 可下载测速。RTSP / RTMP / 组播直连改由 StreamProbe 探测（实测阶段复用验证阶段的成功结论）；
         // 其余探测不了的协议标记为"不可测速"而非"不可用"，这类线路仍可播放，不应在测速后被移除。
-        if (!ProtocolFilter.isSpeedTestable(url)) {
+        if (MulticastUrl.isMulticast(url) || !ProtocolFilter.isSpeedTestable(url)) {
             if (StreamProbe.canProbe(urlStr)) return probeStreamLine(urlStr, channelName, timeoutSeconds, true, null);
             result.setAvailable(false);
             result.setStatus(3);
@@ -2545,6 +2596,8 @@ public class SpeedTestEngine {
         Exception lastErr = null;
         // 只保留第一个拿到数据的分片作样本，用于探测有无视频轨与分辨率
         Capture cap = new Capture();
+        int attempts = 0, passed = 0;
+        StreamQualityScorer.Rates rates = new StreamQualityScorer.Rates();
         for (String seg : sampled) {
             // 已读到足够数据，或正文时长已用满：不再读下一个分片
             if (bodyBytes >= HLS_MIN_USEFUL_BYTES || bodyMs >= HLS_MEASURE_BODY_MS || earlyAborted) break;
@@ -2552,10 +2605,13 @@ public class SpeedTestEngine {
                 timedOut = true;
                 break;
             }
+            attempts++;
             SegmentStat r = downloadSegment(seg, probe, cap.len == 0 ? cap : null,
                     HLS_MEASURE_BYTES - bodyBytes, HLS_MEASURE_BYTES_FAST - bodyBytes,
                     HLS_MEASURE_BODY_MS - bodyMs);
             if (r.bytes > 0) {
+                passed++;
+                rates.add(r.bytes * 1000.0 / Math.max(1, r.bodyMs));
                 bodyBytes += r.bytes;
                 bodyMs += r.bodyMs;
                 totalMs += r.totalMs;
@@ -2584,6 +2640,8 @@ public class SpeedTestEngine {
             }
         }
 
+        result.setSegments(attempts, passed);
+        rates.finish(result);
         if (bodyBytes > 0) {
             // 只按正文耗时算吞吐（不含每个分片的建连/首包等待），与直链口径一致；
             // 正文太快读完不足以计时，才退回含首包等待的总耗时
@@ -2795,7 +2853,7 @@ public class SpeedTestEngine {
     /** 线路地址的 host:port（小写，缺省端口按协议补全）；解析失败返回 null */
     private static String hostKeyOf(String url) {
         if (url == null) return null;
-        String play = StreamUrl.playUrl(url);
+        String play = StreamUrl.transportUrl(url);
         if (play == null) return null;
         String lower = play.trim().toLowerCase(Locale.ROOT);
         // RTSP / RTMP：java.net.URL 不认这些协议，按 URI 解析并补默认端口；组播没有"主机"
@@ -3238,7 +3296,7 @@ public class SpeedTestEngine {
 
     /** 清洗 URL：去掉 '$描述' 与 '|请求头'，得到真正要请求的地址（规则见 StreamUrl） */
     private String cleanUrl(String url) {
-        String u = StreamUrl.playUrl(url);
+        String u = StreamUrl.transportUrl(url);
         return u == null ? "" : u;
     }
 
@@ -3276,7 +3334,7 @@ public class SpeedTestEngine {
         String bestResolution = null;
         boolean audio = LineQuality.isAudioChannel(channel);
         for (String url : channel.getSourceUrls()) {
-            SpeedTestResult r = resultCache.get(url);
+            SpeedTestResult r = getCachedResult(url);
             // 只看本轮测出的结果：本轮没测到的线路，旧评分可能早已失效
             if (r == null || r.getTestTime() < roundStart) continue;
             // 黑屏线路与不可用同等对待，不参与最佳指标
@@ -3324,7 +3382,7 @@ public class SpeedTestEngine {
         int tested = 0;
         int good = 0;
         for (String url : urls) {
-            SpeedTestResult r = resultCache.get(url);
+            SpeedTestResult r = getCachedResult(url);
             // 只认本轮的结果：旧失败可能是几天前的网络波动，线路早已恢复
             if (r == null || r.getTestTime() < roundStart) continue;
             // UNTESTABLE（RTSP/RTMP 等流式协议）只是无法测速，线路本身可能可播，不能删
@@ -3374,7 +3432,7 @@ public class SpeedTestEngine {
             if (isPinnedQuietly(channelManager, channel, url)) continue;
             // 正在播放的线路不按画质删：用户正在看，实际画面比测速采样更可信
             if (LiveChannel.isPlayingUrl(channel, url)) continue;
-            boolean isBlack = LineQuality.isBlackLine(url, resultCache.get(url));
+            boolean isBlack = LineQuality.isBlackLine(url, getCachedResult(url));
             if (channel.removeSource(url)) {
                 if (isBlack) removedBlack++;
                 else removedLow++;
@@ -3477,7 +3535,7 @@ public class SpeedTestEngine {
                     for (int i = 0; i < urls.size() && i < sp.size(); i++) {
                         String u = urls.get(i);
                         if (u == null || !prev.containsKey(u)) continue;
-                        SpeedTestResult r = resultCache.get(u);
+                        SpeedTestResult r = getCachedResult(u);
                         sp.set(i, r != null ? r.getSpeed() : 0d);
                     }
                 }
@@ -3529,7 +3587,7 @@ public class SpeedTestEngine {
         boolean audio = LineQuality.isAudioChannel(channel);
         List<Integer> scores = new ArrayList<>();
         for (String url : channel.getSourceUrls()) {
-            SpeedTestResult r = resultCache.get(url);
+            SpeedTestResult r = getCachedResult(url);
             boolean fresh = r != null && r.getTestTime() >= roundStart;
             int score;
             // 旧结果的"无视频轨"可能已过时，只认本轮的；播放时的黑屏标记自带有效期，任何时候都认
@@ -3550,6 +3608,17 @@ public class SpeedTestEngine {
     /** 按本轮结果更新频道的最佳指标，并按配置模式重排线路（逐频道更新与整轮收尾共用） */
     private void applyChannelResults(LiveChannel channel, long roundStart, boolean sortSources, int sortMode) {
         if (channel == null) return;
+        // 多个频道共用一次物理探测，最终统一按逻辑线路回填速度。
+        synchronized (channel) {
+            List<String> urls = channel.getSourceUrls();
+            List<Double> speeds = channel.getSpeeds();
+            if (urls != null && speeds != null) {
+                for (int i = 0; i < Math.min(urls.size(), speeds.size()); i++) {
+                    SpeedTestResult r = getCachedResult(urls.get(i));
+                    if (r != null && r.getTestTime() >= roundStart) speeds.set(i, r.getSpeed());
+                }
+            }
+        }
         updateChannelBestMetrics(channel, roundStart);
         if (sortSources) {
             if (sortMode == HawkConfig.SORT_MODE_QUALITY_SCORE) {
@@ -3663,7 +3732,9 @@ public class SpeedTestEngine {
         final int sourceIndex;
         final ChannelTracker tracker;
 
-        SpeedTestTask(LiveChannel channel, String url, int sourceIndex, ChannelTracker tracker) {
+        final String logical;
+        SpeedTestTask(LiveChannel channel, String logical, String url, int sourceIndex, ChannelTracker tracker) {
+            this.logical = logical;
             this.channel = channel;
             this.url = url;
             this.sourceIndex = sourceIndex;
@@ -3783,11 +3854,11 @@ public class SpeedTestEngine {
         }
     }
     public boolean isCooling(String url, boolean test) {
-        return health.cooling(url, System.currentTimeMillis(), getCachedResult(url), test);
+        return health.cooling(url, System.currentTimeMillis(), transportResult(url), test);
     }
     public PlaybackHistory.Rating rating(String network, String url, boolean feedback) {
-        return history.rating(key(network, com.github.tvbox.osc.player.MulticastEndpoint.healthKey(url)),
-                getCachedResult(url), feedback, System.currentTimeMillis());
+        return history.rating(key(network, MulticastEndpoint.healthKey(url)),
+                resultCache.lookup(network, url), feedback, System.currentTimeMillis());
     }
 
 }

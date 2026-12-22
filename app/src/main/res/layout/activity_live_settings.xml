@@ -540,6 +540,15 @@
             android:textSize="13sp" />
 
         <!-- 测速操作按钮 -->
+        <CheckBox
+            android:id="@+id/cb_speed_incremental"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:focusable="true"
+            android:text="增量测速（复用近期结果，关闭后重新实测全部线路）"
+            android:textColor="@color/text_secondary"
+            android:textSize="16sp" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -1075,6 +1084,16 @@
             android:text="在本机记录起播、卡顿和失败表现，计入综合分"
             android:textColor="@color/text_secondary"
             android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/btn_clear_playback_history"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:paddingHorizontal="16dp"
+            android:background="@drawable/btn_secondary"
+            android:focusable="true"
+            android:text="清除当前网络的播放评分"
+            android:textColor="@color/text_secondary" />
         <CheckBox
             android:id="@+id/cb_stall_recovery"
             android:layout_width="match_parent"

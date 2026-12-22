@@ -81,6 +81,11 @@ public final class StreamQualityScorer {
                 + res * W_RES
                 + scoreLatency(result.getLatency()) * W_LATENCY
                 + codec * W_CODEC;
+        if (result.getSamples() > 0) {
+            s *= Math.max(0, Math.min(1.0, (double) result.getPassed() / result.getSamples()));
+            Double variation = result.getVariation();
+            if (variation != null && variation > 0) s *= 1 - 0.2 * Math.min(1.0, variation);
+        }
         int score = (int) Math.round(Math.max(0, Math.min(100, s)));
         result.setQualityScore(score);
         return score;

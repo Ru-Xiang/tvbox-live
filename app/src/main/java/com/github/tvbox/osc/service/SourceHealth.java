@@ -50,10 +50,10 @@ public final class SourceHealth {
             success = null;
         }
         return useTests && test != null && !test.isAvailable()
-                && (success == null || success < test.getTestTime())
+                && (success == null || success < test.getMeasuredTime())
                 && !SpeedTestEngine.FAILURE_UNSUPPORTED.equals(test.getFailureType())
                 && !SpeedTestEngine.FAILURE_HIGH_LATENCY.equals(test.getFailureType())
-                && recent(now, test.getTestTime());
+                && recent(now, test.getMeasuredTime());
     }
 
     private static boolean recent(long now, long when) {

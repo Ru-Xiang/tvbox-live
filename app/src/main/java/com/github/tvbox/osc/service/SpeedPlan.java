@@ -20,7 +20,7 @@ final class SpeedPlan {
 
     List<String> routes(String source) {
         List<String> result = new ArrayList<>(2);
-        MulticastEndpoint ep = MulticastEndpoint.parse(source);
+        MulticastEndpoint ep = MulticastEndpoint.parse(com.github.tvbox.osc.util.StreamUrl.transportUrl(source));
         if (ep != null) {
             if (nativeEnabled) result.add(ep.nativeUrl());
             if (!proxy.isEmpty()) result.add(ep.relay(proxy));
@@ -51,7 +51,7 @@ final class SpeedPlan {
     }
 
     static boolean due(SpeedTestResult r, long now, int hours) {
-        return r == null || now < r.getTestTime() || now - r.getTestTime() >= ttl(r, hours);
+        return r == null || now < r.getMeasuredTime() || now - r.getMeasuredTime() >= ttl(r, hours);
     }
 
     /** 同一 URL 只提交一次，跨频道共享结果。强制全量时所有通过初筛的源精测。 */

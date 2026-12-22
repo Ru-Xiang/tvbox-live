@@ -349,4 +349,5 @@ public class HawkConfig {
     public static final String FAVORITE_GROUP_NAME = "★ 收藏";
     public static final String DEFAULT_IPTV_API_URL = "https://live.fanmingming.com";
     public static final String LIVE_STALL_RECOVERY = "live_stall_recovery";
+    public static final String SPEED_INCREMENTAL = "speed_incremental";
 }

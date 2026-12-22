@@ -231,7 +231,6 @@ public class LivePlayActivity extends AppCompatActivity {
     /** 超时换源定时器 */
     private Runnable playTimeoutRunnable;
     /** 本轮换源尝试已经试过的源数量（用于判断该频道是否所有源都已超时/失败） */
-    private int sourceTryCount = 0;
     /** 是否已经为当前频道弹出过"全部超时"提醒，避免重复弹窗 */
     private boolean allSourcesTimeoutPrompted = false;
 
@@ -296,12 +295,15 @@ public class LivePlayActivity extends AppCompatActivity {
             if (!resumed || exoPlayer == null || !exoPlayer.isPlaying() || window == null) return;
             NetworkTaskScheduler.SHARED.playback(LivePlayActivity.this, NetworkTaskScheduler.State.STABLE);
             attempts.recovered();
+            stableAttempt = true;
             restoring = false;
             if (sameNetwork()) {
                 speedTestEngine.health().recovered(currentPlayUrl);
+                LiveChannel channel = channelManager.getCurrentChannel();
+                if (channel != null && channel.getKey().equals(routeKey))
+                    com.github.tvbox.osc.discovery.MulticastHistory.remember(channel, currentPlayUrl);
                 if (feedback()) speedTestEngine.history().remember(sampleNetwork, routeKey, currentPlayUrl);
             }
-            sourceTryCount = 0;
             allSourcesTimeoutPrompted = false;
             lastStableSourceUrl = route == null ? currentPlayUrl : route.source;
         }
@@ -493,6 +495,7 @@ public class LivePlayActivity extends AppCompatActivity {
         // 测速完成事件早于测速后的线路裁剪/列表重建：重建完成后再同步一次列表与在播线路索引
         channelManager.setOnSpeedTestPersistedListener(speedTestPersistedListener);
 
+        NetworkDefaults.status().observe(this, ignored -> reconcileNetwork());
         loadChannelData();
     }
 
@@ -501,6 +504,7 @@ public class LivePlayActivity extends AppCompatActivity {
         super.onResume();
         resumed = true;
         session.resume(SystemClock.uptimeMillis());
+        reconcileNetwork();
         Runnable failure = deferredFailure;
         deferredFailure = null;
         if (failure != null) failure.run();
@@ -631,7 +635,7 @@ public class LivePlayActivity extends AppCompatActivity {
                             if (h == null) return;
                             h.post(() -> {
                                 if (!isAlive() || !started) return;
-                                if (!waitingForNetwork) return;
+                                if (!waitingForNetwork && session.state() != PlaybackRecoveryController.State.FAILED) return;
                                 h.removeCallbacks(networkResumeRunnable);
                                 h.postDelayed(networkResumeRunnable, NETWORK_RESUME_DELAY_MS);
                             });
@@ -701,8 +705,8 @@ public class LivePlayActivity extends AppCompatActivity {
             waitingForNetwork = false;
             return;
         }
-        if (!waitingForNetwork || !resumed) return;
-        if (!isNetworkConnected()) return; // 又断了，等下一次 onAvailable
+        if (!resumed || !isNetworkConnected()) return;
+        if (!waitingForNetwork && !session.restartAfterFailure(MulticastCircuit.NETWORK.generation(), true)) return; // 又断了，等下一次 onAvailable
         LiveChannel ch = channelManager != null ? channelManager.getCurrentChannel() : null;
         if (ch == null) return;
         Timber.i("网络已恢复，自动重连频道: %s", ch.getChannelName());
@@ -712,6 +716,7 @@ public class LivePlayActivity extends AppCompatActivity {
         int idx = (lastStableSourceUrl != null && urls != null) ? urls.indexOf(lastStableSourceUrl) : -1;
         if (idx >= 0) {
             ch.setSourceIndex(idx);
+            if (!hasQueuedManual && ch.getKey().equals(routeKey)) session.requestManual(routeKey, lastStableSourceUrl);
         }
         ToastUtil.show(this, "网络已恢复，正在重新连接");
         // playChannel 会重置换源计数与"全部失败"提醒状态
@@ -1362,8 +1367,12 @@ public class LivePlayActivity extends AppCompatActivity {
         session.start(MulticastCircuit.NETWORK.generation());
         waitingForNetwork = false;
         restoring = reopening = false;
+        if (!channel.getKey().equals(routeKey)) lastStableSourceUrl = null;
         routeKey = channel.getKey();
         String queued = session.takeManual(routeKey, channel.getSourceUrls());
+        hasQueuedManual = false;
+        stableAttempt = false;
+        retryStable = false;
         String preferred = manual ? channel.getCurrentSourceUrl() : queued;
         if (preferred == null && !Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true))
             preferred = channel.getCurrentSourceUrl();
@@ -1381,7 +1390,6 @@ public class LivePlayActivity extends AppCompatActivity {
                 + "/" + channel.getSourceCount());
         // 用户主动切换频道：重置本频道的换源尝试计数和提醒状态；待重播的单频道测速结果作废
         pendingReplayKey = null;
-        sourceTryCount = 0;
         allSourcesTimeoutPrompted = false;
         // 重连/落后窗口恢复的额度一并清零，残留的重连宽限不能带到新频道
         java.util.Arrays.fill(blwTimes, 0L);
@@ -1392,7 +1400,10 @@ public class LivePlayActivity extends AppCompatActivity {
         dismissAllSourcesDialog();
         showChannelInfo(channel);
         if (!isNetworkConnected() && !url.startsWith("file:") && !url.startsWith("content:")) {
-            if (preferred != null) session.requestManual(routeKey, preferred);
+            if (preferred != null) {
+                session.requestManual(routeKey, preferred);
+                hasQueuedManual = manual || queued != null;
+            }
             waitForNetwork();
         } else initPlayer(url);
         loadEpgForChannel(channel);
@@ -2276,7 +2287,6 @@ public class LivePlayActivity extends AppCompatActivity {
         resumeCatchupOffsetMs = -1L;
         // 直播留下的"全部失败 / 等网络"状态与回看无关：不清掉的话，网络回调会把回看拉回直播
         allSourcesTimeoutPrompted = false;
-        sourceTryCount = 0;
         waitingForNetwork = false;
         if (handler != null) handler.removeCallbacks(networkResumeRunnable);
         s.offsetMs = Math.max(0L, Math.min(offsetMs, catchupMaxPositionMs(s)));
@@ -2417,7 +2427,7 @@ public class LivePlayActivity extends AppCompatActivity {
         reconnectGrace = false; // 宽限只用一次
         if (catchup == null && window != null) {
             if (configured <= 0 && !restoring && !grace) return;
-            long delay = session.launchTimeout(SystemClock.uptimeMillis(), configured, restoring || grace);
+            long delay = session.liveTimeout(SystemClock.uptimeMillis(), configured, restoring, grace);
             session.schedule(Timer.START, delay, () -> postSourceFailure(true));
             return;
         }
@@ -2488,6 +2498,16 @@ public class LivePlayActivity extends AppCompatActivity {
         PlaybackWindow.Sample scaled = sample == null ? null : sample.withImpact(impact);
         if (failure == PlaybackFailure.NETWORK) incident.defer(currentPlayUrl, scaled, System.currentTimeMillis());
         else commitFailure(currentPlayUrl, scaled, true, System.currentTimeMillis());
+        if (stableAttempt && route != null && route.canRetryStable(failure)) {
+            PlaybackRecoveryController.Decision decision = session.decide(SystemClock.uptimeMillis(), false, true);
+            if (decision.action == PlaybackRecoveryController.RecoveryAction.RETRY_SOURCE) {
+                stableAttempt = false;
+                retryStable = true;
+                scheduleRetry(decision.delayMs, PlaybackRoute.Mode.FALLBACK);
+                return;
+            }
+        }
+        stableAttempt = false;
         recoverRoute(failure == PlaybackFailure.STALL ? PlaybackRoute.Mode.HEALTHY : PlaybackRoute.Mode.FALLBACK, false);
     }
 
@@ -2734,7 +2754,6 @@ public class LivePlayActivity extends AppCompatActivity {
     }
 
     /**
-     * 黑屏换源：与播放失败共用 sourceTryCount 上限，但不等网络、不弹"全部失败"，
      * 也不先原线路重连；只换到未被标记黑屏的线路，没有就继续播当前线路，不会来回循环。
      */
     private void postBlackFailover() {
@@ -2745,25 +2764,8 @@ public class LivePlayActivity extends AppCompatActivity {
             LiveChannel channel = channelManager.getCurrentChannel();
             if (channel == null || currentPlayUrl == null) return;
             channel.syncSourceIndexTo(logicalSource());
-            int total = channel.getSourceCount();
-            boolean hasOther = false;
-            List<String> urls = channel.getSourceUrls();
-            if (urls != null) {
-                for (String u : urls) {
-                    if (u != null && !u.equals(currentPlayUrl) && isPlayableUrl(u)
-                            && !LineQuality.isMarkedBlack(u)) {
-                        hasOther = true;
-                        break;
-                    }
-                }
-            }
-            if (!hasOther || sourceTryCount + 1 >= total || !isNetworkConnected()) {
-                RunLog.i("黑屏但无其他可换线路，继续播放: " + channel.getChannelName());
-                return;
-            }
-            handler.removeCallbacks(stablePlayResetRunnable);
-            sourceTryCount++;
-            if (catchup == null && findRoute(channel, null, false, currentPlayUrl, PlaybackRoute.Mode.HEALTHY) != null) {
+            if (isNetworkConnected() && catchup == null
+                    && findRoute(channel, null, false, currentPlayUrl, PlaybackRoute.Mode.HEALTHY) != null) {
                 pendingFailure = PlaybackFailure.PERMANENT;
                 handleSourceFailure(false, -1);
             }
@@ -3225,13 +3227,13 @@ public class LivePlayActivity extends AppCompatActivity {
      */
     private Double getSourceSpeedKbps(LiveChannel ch) {
         try {
-            String url = ch.getCurrentSourceUrl();
+            String url = activeTransport(ch);
             // 既不能 HTTP 测速、也不能探测的协议：没有结论，按未测速显示
             boolean probeable = url != null && (com.github.tvbox.osc.util.ProtocolFilter.isSpeedTestable(url)
                     || com.github.tvbox.osc.service.StreamProbe.canProbe(url));
             if (url != null && !probeable) return null;
             if (url != null && speedTestEngine != null) {
-                SpeedTestResult r = speedTestEngine.getCachedResult(url);
+                SpeedTestResult r = speedTestEngine.transportResult(url);
                 // "不可测速"（探测下不了结论）不是"不可用"：按未测速显示
                 if (r != null && SpeedTestEngine.UNTESTABLE.equals(r.getFailureType())) return null;
                 // RTSP 探测确认在线，但没有速度
@@ -3247,19 +3249,6 @@ public class LivePlayActivity extends AppCompatActivity {
                     return r.getSpeed();
                 }
             }
-            // 2) 按线路下标取该线路自身的测速值。
-            //    speeds 与 sourceUrls 严格一一对应（测速时按 sourceIndex 写入，
-            //    去重/过滤时也同步裁剪），所以这就是"当前线路"的测速值。
-            //
-            //    ⚠️ 这里绝不能用 getBestSpeed() 兜底：那是频道内<b>最快线路</b>的速度，
-            //    会让每条线路都显示同一个数字，正是要避免的误导。
-            java.util.List<Double> speeds = ch.getSpeeds();
-            int idx = ch.getSourceIndex();
-            if (speeds != null && idx >= 0 && idx < speeds.size()) {
-                Double v = speeds.get(idx);
-                // 0 也是有效信息：说明这条线路测过但不可用，需与"未测速"区分
-                if (v != null) return v;
-            }
         } catch (Throwable ignore) {
             // 忽略，按未测速处理
         }
@@ -3269,9 +3258,9 @@ public class LivePlayActivity extends AppCompatActivity {
     /** 当前线路的实时倍率（测速缓存里的），未知返回 0 */
     private double getSourceRealtime(LiveChannel ch) {
         try {
-            String url = ch.getCurrentSourceUrl();
+            String url = activeTransport(ch);
             if (url == null || speedTestEngine == null) return 0;
-            SpeedTestResult r = speedTestEngine.getCachedResult(url);
+            SpeedTestResult r = speedTestEngine.transportResult(url);
             return r != null && r.isAvailable() ? r.getRealtime() : 0;
         } catch (Throwable t) {
             return 0;
@@ -3744,7 +3733,7 @@ public class LivePlayActivity extends AppCompatActivity {
                                     // 测速排序也会把 sourceIndex 归零而不切换播放
                                     LiveChannel cur = channelManager.getCurrentChannel();
                                     boolean playingChannel = isPlayingChannel(channel);
-                                    String playing = currentPlayUrl;
+                                    String playing = logicalSource();
                                     if (playing == null && playingChannel && cur != null) {
                                         playing = cur.getCurrentSourceUrl();
                                     }
@@ -3995,7 +3984,7 @@ public class LivePlayActivity extends AppCompatActivity {
         }
         boolean playingFine = !allSourcesTimeoutPrompted
                 && exoPlayer != null && exoPlayer.getPlaybackState() == Player.STATE_READY
-                && currentPlayUrl != null && lines.contains(currentPlayUrl);
+                && PlaybackRoute.retained(route, currentPlayUrl, lines, cur == null ? null : cur.getSourceUrls());
         if (playingFine) {
             resyncPlayingChannel(false);
             return;
@@ -4152,7 +4141,12 @@ public class LivePlayActivity extends AppCompatActivity {
             playChannel(channel);
             return;
         }
-        PlaybackRoute next = findRoute(channel, null, false, currentPlayUrl, mode);
+        PlaybackRoute next = null;
+        if (waited && retryStable && route != null && channel.getSourceUrls().contains(route.source)
+                && route.canResume(MulticastUrl.directEnabled(), MulticastEndpoint.proxyBase(MulticastUrl.udpxy()),
+                        MulticastCircuit.NETWORK.blocked(SystemClock.elapsedRealtime()))) next = route;
+        retryStable = false;
+        if (next == null) next = findRoute(channel, null, false, currentPlayUrl, mode);
         PlaybackRoute retry = next == null ? findRoute(channel, null, false, null, PlaybackRoute.Mode.RETRY) : null;
         long now = SystemClock.uptimeMillis();
         PlaybackRecoveryController.Decision decision = waited
@@ -4191,10 +4185,54 @@ public class LivePlayActivity extends AppCompatActivity {
     private PlaybackWindow window;
     private PlaybackFailure pendingFailure;
     private boolean restoring, reopening;
+    private boolean stableAttempt, retryStable, hasQueuedManual;
+
+    /** 画像补全只轮转统计窗口；真实换网才允许发起新的恢复会话。 */
+    private void reconcileNetwork() {
+        if (!resumed || !started || catchup != null || !isAlive()) return;
+        long generation = MulticastCircuit.NETWORK.generation();
+        boolean connected = isNetworkConnected();
+        if (session.restartAfterFailure(generation, connected) || (waitingForNetwork && connected)) {
+            resumeAfterNetworkBack();
+            return;
+        }
+        if (!session.active() || waitingForNetwork || route == null) return;
+        boolean playing = exoPlayer != null && exoPlayer.isPlaying();
+        if (!connected && !playing && !route.url.startsWith("file:") && !route.url.startsWith("content:")) {
+            waitForNetwork();
+            return;
+        }
+        boolean changed = !attempts.sameConnection(generation);
+        if (changed) {
+            if (!playing) {
+                LiveChannel channel = channelManager.getCurrentChannel();
+                if (channel != null) playChannel(channel);
+                return;
+            }
+            attempts.reset(generation);
+        }
+        String network = NetworkDefaults.metricKey();
+        if (changed || !network.equals(sampleNetwork)) {
+            incident.discard();
+            sampleNetwork = network;
+            if (window != null) {
+                long now = SystemClock.elapsedRealtime();
+                window = PlaybackWindow.rebind(now, playing && (firstFrameRendered || audioOnlyTracks));
+                interruptStable();
+                if (playing) observePlaying();
+            }
+        }
+    }
     private Runnable deferredFailure;
 
+    private String activeTransport(LiveChannel ch) {
+        String logical = ch.getCurrentSourceUrl();
+        return route != null && route.source.equals(logical) && ch.getKey().equals(routeKey)
+                ? route.url : logical;
+    }
+
     private String logicalSource() {
-        return route != null && route.url.equals(currentPlayUrl) ? route.source : currentPlayUrl;
+        return PlaybackRoute.logical(route, currentPlayUrl);
     }
 
     private boolean feedback() { return Hawk.get(HawkConfig.PLAYBACK_FEEDBACK, true); }
@@ -4204,14 +4242,18 @@ public class LivePlayActivity extends AppCompatActivity {
         boolean retry = mode == PlaybackRoute.Mode.RETRY;
         boolean useFeedback = feedback();
         boolean sort = Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true);
+        boolean quality = sort && Hawk.get(HawkConfig.SPEED_SORT_MODE, HawkConfig.SORT_MODE_QUALITY_SCORE)
+                == HawkConfig.SORT_MODE_QUALITY_SCORE;
+        boolean filterBlack = LineQuality.filterBlackEnabled();
+        boolean audio = LineQuality.isAudioChannel(channel);
         String network = NetworkDefaults.metricKey();
         return PlaybackRoute.choose(channel.getSourceUrls(), preferred, manual, MulticastUrl.directEnabled(),
                 MulticastEndpoint.proxyBase(MulticastUrl.udpxy()),
                 retry ? java.util.Collections.emptySet() : attempts.excluded(current, SystemClock.elapsedRealtime()),
-                url -> LineQuality.isMarkedBlack(url) || speedTestEngine.isCooling(url, sort),
+                url -> PlaybackRoute.blacklisted(filterBlack, audio, LineQuality.isMarkedBlack(url)) || speedTestEngine.isCooling(url, sort),
                 MulticastCircuit.NETWORK.blocked(SystemClock.elapsedRealtime()), NetworkDefaults.preferHttp(),
-                retry ? attempts::retryPriority : url -> sort ? speedTestEngine.rating(network, url, useFeedback).score : 0,
-                retry || !useFeedback || !sort ? null : speedTestEngine.history().lastStable(network, channel.getKey()), mode);
+                PlaybackRoute.priority(retry, quality, attempts, url -> speedTestEngine.rating(network, url, useFeedback).score),
+                retry || !useFeedback || !quality ? null : speedTestEngine.history().lastStable(network, channel.getKey()), mode);
     }
 
     private boolean sameNetwork() {
@@ -4350,6 +4392,7 @@ public class LivePlayActivity extends AppCompatActivity {
     private boolean connectRoute(PlaybackRoute next, boolean announce) {
         LiveChannel channel = channelManager.getCurrentChannel();
         if (channel == null || next == null || !channel.syncSourceIndexTo(next.source)) return false;
+        stableAttempt = false;
         route = next;
         restoring = true;
         reconnectGrace = next.url.equals(currentPlayUrl);
@@ -4364,7 +4407,10 @@ public class LivePlayActivity extends AppCompatActivity {
             playChannel(channel);
             return;
         }
-        if (channel.getKey().equals(routeKey) && session.state() == PlaybackRecoveryController.State.FAILED) return;
+        if (channel.getKey().equals(routeKey) && session.state() == PlaybackRecoveryController.State.FAILED) {
+            if (session.restartAfterFailure(MulticastCircuit.NETWORK.generation(), isNetworkConnected())) playChannel(channel);
+            return;
+        }
         switch (session.foreground(channel.getKey().equals(routeKey), !isNetworkConnected(),
                 MulticastCircuit.NETWORK.generation())) {
             case WAIT_NETWORK: waitForNetwork(); return;

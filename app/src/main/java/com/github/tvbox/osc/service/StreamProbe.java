@@ -1,6 +1,9 @@
 package com.github.tvbox.osc.service;
 
 import android.net.Uri;
+import com.github.tvbox.osc.player.MulticastCircuit;
+import com.github.tvbox.osc.player.MulticastEndpoint;
+import com.github.tvbox.osc.discovery.NetworkDefaults;
 import android.os.SystemClock;
 import android.util.Base64;
 
@@ -86,8 +89,7 @@ public final class StreamProbe {
      * 最近一次组播探测一个包都没收到的时刻（elapsedRealtime）。不在 IPTV 专网时所有组播都收不到，
      * 这段时间内其余组播线路直接"无法判断"，不再逐条排队把测速线程拖住
      */
-    private static volatile long multicastSilentAt = -1L;
-    private static final long MULTICAST_SILENT_TTL_MS = 60_000L;
+
 
     /** 结论里的失败分类（与 SpeedTestEngine 的 TIMEOUT / DNS / OTHER / HTTP_ERROR 口径一致） */
     static final String FAIL_TIMEOUT = "TIMEOUT";
@@ -130,7 +132,7 @@ public final class StreamProbe {
 
     /** 这条线路能用本类探测（RTSP / RTMP / 组播直连） */
     public static boolean canProbe(@Nullable String raw) {
-        String play = StreamUrl.playUrl(raw);
+        String play = StreamUrl.transportUrl(raw);
         if (play == null) return false;
         String l = play.trim().toLowerCase(Locale.ROOT);
         if (l.startsWith("rtsp://")) return true;
@@ -140,7 +142,7 @@ public final class StreamProbe {
 
     /** 组播直连线路（设置了 udpxy 时 playUrl 已改写成 http，走 HTTP 测速，不算） */
     static boolean isMulticastDirect(@Nullable String raw) {
-        String play = StreamUrl.playUrl(raw);
+        String play = StreamUrl.transportUrl(raw);
         if (play == null) return false;
         String l = play.trim().toLowerCase(Locale.ROOT);
         return MulticastUrl.isMulticast(l) && MulticastUrl.directEnabled() && MulticastUrl.playable(l);
@@ -154,7 +156,9 @@ public final class StreamProbe {
      * @param allowCached true＝可直接用 90 秒内的成功结论
      */
     static Outcome probe(String raw, long deadlineMs, boolean allowCached) {
-        String key = StreamUrl.withoutMeta(raw);
+        String key = SpeedRound.key(NetworkDefaults.metricKey(), raw);
+        if (isMulticastDirect(raw) && MulticastCircuit.NETWORK.blocked(SystemClock.elapsedRealtime()))
+            return inconclusive("当前网络原生组播暂时熔断");
         if (allowCached) {
             synchronized (CACHE) {
                 Outcome c = CACHE.get(key);
@@ -162,7 +166,7 @@ public final class StreamProbe {
             }
         }
         Outcome o;
-        String play = StreamUrl.playUrl(raw);
+        String play = StreamUrl.transportUrl(raw);
         String l = play == null ? "" : play.trim().toLowerCase(Locale.ROOT);
         try {
             if (l.startsWith("rtsp://")) {
@@ -248,15 +252,16 @@ public final class StreamProbe {
     // ============ 组播直连 ============
 
     private static Outcome probeMulticast(String url, long deadlineMs) throws InterruptedException {
-        long silent = multicastSilentAt;
-        if (silent >= 0 && SystemClock.elapsedRealtime() - silent < MULTICAST_SILENT_TTL_MS) {
-            return inconclusive("组播收不到包（本机可能不在 IPTV 网络）");
-        }
+        MulticastEndpoint ep = MulticastEndpoint.parse(url);
+        long generation = MulticastCircuit.NETWORK.generation();
         if (!MULTICAST_PERMIT.tryAcquire(MULTICAST_QUEUE_WAIT_MS, TimeUnit.MILLISECONDS)) {
             return inconclusive("组播探测排队超时");
         }
         MulticastDataSource ds = new MulticastDataSource(App.getInstance());
         try {
+            if (generation != MulticastCircuit.NETWORK.generation()
+                    || MulticastCircuit.NETWORK.blocked(SystemClock.elapsedRealtime()))
+                return inconclusive("当前网络原生组播已暂停");
             // 排到时预算可能已过：组播收包本身要一个窗口，给它重新算预算
             long myDeadline = readDeadline(Math.max(deadlineMs, System.currentTimeMillis()));
             ds.setReceiveTimeoutMs((int) clamp(myDeadline - System.currentTimeMillis(), 1000, 4000));
@@ -264,15 +269,15 @@ public final class StreamProbe {
             try {
                 ds.open(new DataSpec(Uri.parse(url)));
             } catch (IOException e) {
-                multicastSilentAt = SystemClock.elapsedRealtime();
+                if (ep != null && !Thread.currentThread().isInterrupted())
+                    MulticastCircuit.NETWORK.report(generation, ep.group, false, SystemClock.elapsedRealtime());
                 return inconclusive("组播加入失败: " + msgOf(e));
             }
             long opened = SystemClock.elapsedRealtime();
             Outcome o = readStream(ds::read, opened, myDeadline, "组播");
             o.latencyMs = opened - t0;
-            // 一个包都没收到：记下"组播不通"，60 秒内其余组播线路不再排队探测；收到过包则清除
-            if (o.ok) multicastSilentAt = -1L;
-            else if (FAIL_TIMEOUT.equals(o.failureType)) multicastSilentAt = SystemClock.elapsedRealtime();
+            if (ep != null && !Thread.currentThread().isInterrupted() && (o.ok || FAIL_TIMEOUT.equals(o.failureType)))
+                MulticastCircuit.NETWORK.report(generation, ep.group, o.ok, SystemClock.elapsedRealtime());
             // 组播收不到包多半是本机不在 IPTV 专网（或 IGMP 被拦），与线路好坏分不清：不下"不可用"的结论
             if (!o.ok) o.inconclusive = true;
             return o;
