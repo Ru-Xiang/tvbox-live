@@ -12,6 +12,7 @@ import com.github.tvbox.osc.bean.LiveChannel;
 import com.github.tvbox.osc.bean.SpeedTestResult;
 import com.github.tvbox.osc.cache.LiveChannelDatabase;
 import com.github.tvbox.osc.service.SpeedTestEngine;
+import com.github.tvbox.osc.service.SpeedReport;
 import com.github.tvbox.osc.util.StreamQualityScorer;
 import com.github.tvbox.osc.util.ChannelNameMatcher;
 import com.github.tvbox.osc.util.HawkConfig;
@@ -464,7 +465,7 @@ public class ChannelManager {
                 }
             }
             int oldLines = getTotalSourceCount();
-            if (totalChannels < oldChannels || newLines < oldLines) {
+            if (iptvApiService.templateFailed() || totalChannels < oldChannels || newLines < oldLines) {
                 Timber.w("拉源网络受损，结果(%d 频道/%d 线路)少于现有列表(%d/%d)，保留现有列表",
                         totalChannels, newLines, oldChannels, oldLines);
                 // 复位上次更新时间：残缺结果未被采用，下次启动应重新尝试，而不是再等一个更新周期
@@ -500,13 +501,29 @@ public class ChannelManager {
      * 保证测速仍可进行。
      */
     public void reloadForSpeedTest(SpeedTestReloadCallback callback) {
+        reloadForSpeedTest(callback, true);
+    }
+
+    /** 后台 Worker 可在播放页加载前触发，不能让残缺的首轮覆盖磁盘上的源库。 */
+    private void recoverRawIfEmpty() {
+        if (!rawGroups.isEmpty()) return;
+        List<ChannelGroup> cached = loadFromDatabase();
+        synchronized (rawLock) {
+            if (rawGroups.isEmpty() && !cached.isEmpty()) rawGroups = cached;
+        }
+    }
+
+    private void reloadForSpeedTest(SpeedTestReloadCallback callback, boolean retryBusy) {
         final String fp = sourceConfigFingerprint();
         iptvApiService.fetchAndMergeSources(new IptvApiService.FetchCallback() {
             @Override
             public void onSuccess(List<ChannelGroup> groups, int totalChannels) {
+                String state = "刷新不完整，沿用原库";
                 try {
+                    if (iptvApiService.isLastFetchDegraded()) recoverRawIfEmpty();
                     if (groups != null && !groups.isEmpty()
                             && !shouldKeepCurrentOnDegraded(groups, totalChannels)) {
+                        state = iptvApiService.isLastFetchDegraded() ? "部分刷新" : "已刷新";
                         // 不按测速缓存重排：测速按每频道配额只测前几条，重排会让上轮失败的线路永远测不到
                         synchronized (rawLock) {
                             rawGroups = groups;
@@ -519,7 +536,7 @@ public class ChannelManager {
                 } catch (Throwable t) {
                     Timber.w(t, "测速前刷新源后处理异常");
                 }
-                notifyReadySafely(callback);
+                notifyReadySafely(callback, state);
             }
 
             @Override
@@ -535,12 +552,15 @@ public class ChannelManager {
                         } catch (Throwable ignore) {
                         }
                     }
-                    iptvApiService.runAfterCurrentFetch(() -> notifyReadySafely(callback));
+                    iptvApiService.runAfterCurrentFetch(() -> {
+                        if (retryBusy) reloadForSpeedTest(callback, false);
+                        else notifyReadySafely(callback, "并发刷新，使用现有源库");
+                    });
                     return;
                 }
                 Timber.w("测速前刷新源失败，使用当前列表测速: %s", errorMsg);
                 // 刷新失败不阻断测速，回退到当前内存中的频道
-                notifyReadySafely(callback);
+                notifyReadySafely(callback, "刷新失败，回退原库");
             }
 
             @Override
@@ -565,11 +585,23 @@ public class ChannelManager {
      * 最终在拉源线程抛出未捕获异常导致<b>进程崩溃</b>（正是"加载测速列表"阶段的闪退）。
      * 因此这里统一兜住 {@link Throwable}，并保证只回调一次。
      */
-    private void notifyReadySafely(SpeedTestReloadCallback callback) {
+    private void notifyReadySafely(SpeedTestReloadCallback callback, String state) {
         if (callback == null) return;
         ArrayList<LiveChannel> channels;
         try {
-            channels = speedSnapshot();
+            recoverRawIfEmpty();
+            try {
+                discovered = Discovery.visible();
+            } catch (RuntimeException error) {
+                Timber.w(error, "发现缓存异常，继续使用订阅库");
+            }
+            String summary = state + " · " + iptvApiService.fetchSummary()
+                    + " · 原库 " + getTotalSourceCount() + " · 发现候选 " + discovered.size();
+            notifyProgressSafely(callback, summary);
+            SpeedReport batch = new SpeedReport(summary);
+            batch.addAll(speedSnapshot());
+            if (batch.isEmpty()) batch.publish("没有候选 · " + summary);
+            channels = batch;
         } catch (Throwable t) {
             Timber.w(t, "汇总待测速频道失败，回退为空列表");
             channels = new ArrayList<>();
@@ -742,7 +774,6 @@ public class ChannelManager {
             }
             int added = 0;
             for (String c : candidates) {
-                if (urls.size() >= LiveChannel.MAX_SOURCE_URLS) break;
                 if (c == null || c.isEmpty() || exact.contains(c)) continue;
                 String k = com.github.tvbox.osc.util.ChannelDeduper.lineKey(c);
                 if (keys.contains(k)) continue;
@@ -1374,8 +1405,8 @@ public class ChannelManager {
                 if (channel.removeSource(url)) continue;
                 // 升级兼容：1.2.4 拉黑的旧写法匹配现在带 '|请求头' 的同一路流（见 sameStoredLine）
                 String actual;
-                int guard = 0;
-                while (guard++ < LiveChannel.MAX_SOURCE_URLS
+                int remaining = channel.getSourceUrls().size();
+                while (remaining-- > 0
                         && (actual = resolveStoredLine(channel.getSourceUrls(), url)) != null) {
                     if (!channel.removeSource(actual)) break;
                 }
@@ -1412,10 +1443,12 @@ public class ChannelManager {
         return count;
     }
 
-    /** 获取总源数 */
-    public int getTotalSourceCount() {
+    /** 原库总数与展示总数独立统计，显示设置不影响下轮测速。 */
+    public int getTotalSourceCount() { return countSources(rawGroups); }
+    public int getDisplaySourceCount() { return countSources(channelGroups); }
+
+    private static int countSources(List<ChannelGroup> groups) {
         int count = 0;
-        List<ChannelGroup> groups = rawGroups;
         if (groups == null) return 0;
         try {
             for (ChannelGroup group : new ArrayList<>(groups)) {
@@ -1460,7 +1493,7 @@ public class ChannelManager {
 
     /**
      * 重新构建对外展示的分组列表：
-     * 直接引用原始分组，并对每个频道应用线路级偏好（黑名单过滤 + 自定义置顶顺序）。
+     * 只修改展示副本，对每个频道应用线路级偏好（黑名单过滤 + 自定义置顶顺序）。
      *
      * <p>无可用播放源的频道不会进入展示列表（判定见 {@link #hasPlayableSource}），
      * 与本地节目列表的生成规则保持一致：测速后明确全部线路不可用的频道直接隐藏，
@@ -1495,6 +1528,7 @@ public class ChannelManager {
                 if (channels != null) {
                     for (LiveChannel channel : new ArrayList<>(channels)) {
                         if (channel == null) continue;
+                        channel = channel.displayCopy();
                         try { applySourcePrefs(channel); } catch (Exception ignore) {}
                         // 线路偏好应用后再判断可用性（黑名单可能已移除全部可用线路）
                         if (!hasPlayableSource(channel, roundStart, abortedAt)) {
@@ -1509,18 +1543,14 @@ public class ChannelManager {
                 }
             }
 
-            if (!discovered.isEmpty()) {
-                for (ChannelGroup group : display) {
-                    List<LiveChannel> rows = group.getChannels();
-                    for (int i = 0; i < rows.size(); i++) rows.set(i, rows.get(i).displayCopy());
-                }
-                Candidate.mergeForRanking(display, discovered, sourceBlacklist, System.currentTimeMillis());
-                if (Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true)) reorderGroups(display, null);
-                for (ChannelGroup group : display) for (LiveChannel row : group.getChannels()) {
-                    applySourcePrefs(row);
-                }
-                trimRankedGroups(display, null);
+            Candidate.mergeForRanking(display, discovered, sourceBlacklist, System.currentTimeMillis());
+            if (abortedAt == 0 && (roundStart > 0 || speedTestEngine.getLastPartialRound() != null))
+                applyRoundResultsByUrl(display, roundStart, null, true);
+            if (Hawk.get(HawkConfig.SPEED_SORT_SOURCES, true)) reorderGroups(display, null);
+            for (ChannelGroup group : display) for (LiveChannel row : group.getChannels()) {
+                applySourcePrefs(row);
             }
+            trimRankedGroups(display);
             for (int i = 0; i < display.size(); i++) {
                 display.get(i).setGroupIndex(i);
             }
@@ -1752,23 +1782,8 @@ public class ChannelManager {
         return url != null && url.equals(pinnedUrl(channel));
     }
 
-    /**
-     * 按"单频道最多线路"裁剪 rawGroups 中每个频道的线路。
-     *
-     * 调用时机：测速完成后。此时线路已按可用性与质量排序，截断即保留最佳的若干条，
-     * 既能提供换源备选，又避免超大列表长期占用内存与数据库空间。
-     * 注意：下一次测速会重新联网拉取全量线路，不会因此丢失候选。
-     */
-    private void applyUrlsLimitToRaw() {
-        applyUrlsLimitToRaw(null);
-    }
-
-    /** @param only 只裁剪这些频道（按对象身份）；null 表示全部频道 */
-    private synchronized void applyUrlsLimitToRaw(java.util.Set<LiveChannel> only) {
-        trimRankedGroups(rawGroups, only);
-    }
-
-    private void trimRankedGroups(List<ChannelGroup> groups, java.util.Set<LiveChannel> only) {
+    /** 只裁剪展示副本，原始库供断网、重测及取消后恢复。 */
+    private void trimRankedGroups(List<ChannelGroup> groups) {
         int urlsLimit = Hawk.get(HawkConfig.IPTV_URLS_LIMIT, HawkConfig.DEFAULT_URLS_LIMIT);
         if (urlsLimit <= 0 || groups == null) return;
         int trimmed = 0;
@@ -1776,47 +1791,7 @@ public class ChannelManager {
             if (group == null || group.getChannels() == null) continue;
             for (LiveChannel ch : new ArrayList<>(group.getChannels())) {
                 if (ch == null) continue;
-                if (only != null && !only.contains(ch)) continue;
-                List<String> urls = ch.getSourceUrls();
-                if (urls == null || urls.size() <= urlsLimit) continue;
-                // 裁剪前记下当前线路：重排时只有正在播放的频道（播放提示）索引非 0，
-                // 一律复位 0 会让它的索引指向播放器并未在播的线路（稳定线路记录/自动换源错位）
-                String cur = ch.getCurrentSourceUrl();
-                // 保留下标：前 urlsLimit 条；用户置顶的线路排在上限之外时换掉最后一条保留，
-                // 否则置顶线路被裁掉、置顶偏好随之静默失效
-                List<Integer> keepIdx0 = new ArrayList<>(urlsLimit);
-                for (int i = 0; i < urlsLimit; i++) keepIdx0.add(i);
-                String pinned = pinnedUrl(ch);
-                int pinnedIdx = pinned == null ? -1 : urls.indexOf(pinned);
-                if (pinnedIdx >= urlsLimit) keepIdx0.set(urlsLimit - 1, pinnedIdx);
-                // 正在播放的线路排在上限之外时，换掉最后一个非置顶的保留位：
-                // 否则卡断时"原线路重连"找不到它，只能换线。上限只有 1 条时首条优先，不做替换
-                if (urlsLimit >= 2) {
-                    int playingIdx = -1;
-                    for (int i = urlsLimit; i < urls.size(); i++) {
-                        if (LiveChannel.isPlayingUrl(ch, urls.get(i))) {
-                            playingIdx = i;
-                            break;
-                        }
-                    }
-                    if (playingIdx >= 0 && !keepIdx0.contains(playingIdx)) {
-                        int slot = keepIdx0.get(urlsLimit - 1) == pinnedIdx ? urlsLimit - 2 : urlsLimit - 1;
-                        keepIdx0.set(slot, playingIdx);
-                    }
-                }
-                List<String> kept = new ArrayList<>(urlsLimit);
-                for (int i : keepIdx0) kept.add(urls.get(i));
-                List<Double> speeds = ch.getSpeeds();
-                ch.setSourceUrls(kept);
-                if (speeds != null && speeds.size() == urls.size()) {
-                    List<Double> keptSpeeds = new ArrayList<>(urlsLimit);
-                    for (int i : keepIdx0) keptSpeeds.add(speeds.get(i));
-                    ch.setSpeeds(keptSpeeds);
-                } else if (speeds != null && speeds.size() > urlsLimit) {
-                    ch.setSpeeds(new ArrayList<>(speeds.subList(0, urlsLimit)));
-                }
-                int keepIdx = cur == null ? -1 : kept.indexOf(cur);
-                ch.setSourceIndex(keepIdx >= 0 ? keepIdx : 0);
+                if (!ch.trimDisplay(urlsLimit, pinnedUrl(ch))) continue;
                 trimmed++;
             }
         }
@@ -1979,7 +1954,6 @@ public class ChannelManager {
                 Hawk.put(KEY_NET_ABORTED_ROUND_AT, Math.max(1L, prev > 0 ? Math.min(prev, at) : at));
             } catch (Throwable ignore) {
             }
-            restorePinnedSources(roundStart, rawReplacedAt > roundStart);
             // 引擎已按本轮（断网）结果重排：之前最佳的线路因网络失败被排到末尾。
             // 按上一正常轮的结论重排回去（断网失败视为未测），避免会话内与之后刷新都先播失效线路
             try {
@@ -2000,22 +1974,9 @@ public class ChannelManager {
         } catch (Throwable ignore) {
         }
 
-        // 测速期间 rawGroups 被刷新整体替换：测速引擎的剔除/测速值/排序作用在已被丢弃的旧对象上，
-        // 这里按 URL 对当前列表补做一遍（与引擎同一规则），否则失败线路留在列表里、速度不显示
-        final boolean swapped = roundStart > 0 && rawReplacedAt > roundStart;
-        if (swapped || !discovered.isEmpty()) {
-            applyRoundResultsByUrl(roundStart);
-        } else {
-            // 未被替换：引擎可能已把用户置顶的线路当作不可用删掉，按 URL 补回
-            restorePinnedSources(roundStart, false);
-        }
-        // 裁剪前按测速缓存（以 URL 为键）重排当前 rawGroups 的线路：若测速期间
-        // rawGroups 被源刷新整体替换，测速引擎排序的是已被丢弃的旧对象，
-        // 新对象仍是拉取顺序，直接截断会丢掉测出的最佳线路。对未被替换的情况幂等。
+        // 引擎只处理独立快照。原库回填指标和顺序，不删除未入选线路。
+        applyRoundResultsByUrl(rawGroups, roundStart, null, false);
         reorderRawByCachedResults();
-        // 测速已覆盖全部线路，此处按“单频道最多线路”只保留最佳的若干条
-        // （可用线路已按质量排在前面，置顶线路始终保留），控制长期内存与数据库体积
-        applyUrlsLimitToRaw();
         // 重建展示列表以反映测速后的线路排序与过滤
         rebuildDisplayGroups();
         // 重建完成后通知界面重同步（列表与播放线路索引），见 speedTestPersistedListener
@@ -2031,6 +1992,7 @@ public class ChannelManager {
         }
         // 列表在测速中途被替换且有频道一条线路都没测到：内容照常保存（供恢复），
         // 但不刷新"本地列表生成时间"，不把未测速的列表当作测速结果
+        boolean swapped = roundStart > 0 && rawReplacedAt > roundStart;
         boolean stamp = !(swapped && countUntestedChannels(roundStart) > 0);
         saveLocalPlaylist(playlist, stamp);
         Timber.i("测速后已生成并持久化最佳线路本地播放列表%s", stamp ? "" : "（列表中途被刷新，未记为已测速）");
@@ -2065,18 +2027,9 @@ public class ChannelManager {
             Timber.w("单频道测速疑似网络异常，结果未应用");
             return;
         }
-        // 测速期间列表被刷新整体替换：引擎的剔除/测速值作用在旧对象上，按 URL 对当前列表补做
-        // （以本轮起点为界，只有本轮测到的线路参与）
-        final boolean swapped = rawReplacedAt > partialStart;
-        if (swapped || !discovered.isEmpty()) {
-            // 只作用于本轮测到的频道：共享同一线路的其它频道不能被这一两条线路的结果改写
-            applyRoundResultsByUrl(partialStart, tested);
-        } else {
-            restorePinnedSources(partialStart, false);
-        }
         if (!tested.isEmpty()) {
+            applyRoundResultsByUrl(rawGroups, partialStart, tested, false);
             reorderRawByCachedResults(tested);
-            applyUrlsLimitToRaw(tested);
         }
         rebuildDisplayGroups();
         notifySpeedTestPersisted();
@@ -2159,13 +2112,8 @@ public class ChannelManager {
      * 及黑屏 / 低分辨率线路（见 {@link #removeLowQualitySources}），
      * 并写入各线路速度与频道最佳速度/评分/分辨率。
      */
-    private void applyRoundResultsByUrl(long roundStart) {
-        applyRoundResultsByUrl(roundStart, null);
-    }
-
-    /** @param only 只处理这些频道（按对象身份）；null 表示全部频道 */
-    private void applyRoundResultsByUrl(long roundStart, java.util.Set<LiveChannel> only) {
-        List<ChannelGroup> groups = rawGroups;
+    private void applyRoundResultsByUrl(List<ChannelGroup> groups, long roundStart,
+                                        java.util.Set<LiveChannel> only, boolean display) {
         if (groups == null) return;
         boolean filter = true;
         try {
@@ -2182,7 +2130,7 @@ public class ChannelManager {
                     List<String> urls = ch.getSourceUrls();
                     if (urls == null || urls.isEmpty()) continue;
                     boolean anyTested = false;
-                    if (filter) {
+                    if (display && filter) {
                         String pinned = pinnedUrl(ch);
                         List<String> toRemove = new ArrayList<>();
                         // 与引擎 removeUnavailableSources 同一口径："全部失败"按本轮实际测到的线路算
@@ -2208,7 +2156,7 @@ public class ChannelManager {
                         }
                     }
                     // 画质过滤（黑屏 / 低分辨率）有各自的开关，不受"过滤不可用线路"影响
-                    removeLowQualitySources(ch, roundStart);
+                    if (display) removeLowQualitySources(ch, roundStart);
                     urls = ch.getSourceUrls();
                     List<Double> speeds = new ArrayList<>(urls.size());
                     List<Double> oldSpeeds = ch.getSpeeds();
@@ -2286,50 +2234,6 @@ public class ChannelManager {
         if (black + low > 0) Timber.d("频道 %s 移除黑屏线路 %d 条、低分辨率线路 %d 条", ch.getChannelName(), black, low);
     }
 
-    /**
-     * 把被测速剔除的用户置顶线路补回频道首位。
-     * 仅当列表未被替换、且该线路本轮确实测过（说明测速开始时它就在列表里，是被测速删掉的，
-     * 而不是上游已下线）时补回；被拉黑的线路不会补回（拉黑时已从置顶顺序中移除）。
-     */
-    private void restorePinnedSources(long roundStart, boolean swapped) {
-        if (swapped || roundStart <= 0 || sourceOrder.isEmpty()) return;
-        List<ChannelGroup> groups = rawGroups;
-        if (groups == null) return;
-        int restored = 0;
-        for (ChannelGroup g : new ArrayList<>(groups)) {
-            if (g == null) continue;
-            for (LiveChannel ch : g.snapshotChannels()) {
-                if (ch == null) continue;
-                String pinned = pinnedUrl(ch);
-                if (pinned == null || isSourceBlacklisted(ch, pinned)) continue;
-                SpeedTestResult r = speedTestEngine.getCachedResult(pinned);
-                if (r == null || r.getTestTime() < roundStart) continue;
-                synchronized (ch) {
-                    List<String> urls = ch.getSourceUrls();
-                    if (urls == null || urls.contains(pinned)) continue;
-                    List<String> newUrls = new ArrayList<>(urls.size() + 1);
-                    newUrls.add(pinned);
-                    newUrls.addAll(urls);
-                    List<Double> sp = ch.getSpeeds();
-                    List<Double> newSpeeds = new ArrayList<>(urls.size() + 1);
-                    newSpeeds.add(safe(r.getSpeed()));
-                    if (sp != null && sp.size() == urls.size()) {
-                        newSpeeds.addAll(sp);
-                    } else {
-                        newSpeeds.addAll(java.util.Collections.nCopies(urls.size(), 0d));
-                    }
-                    int idx = Math.max(0, ch.getSourceIndex());
-                    ch.setSourceUrls(newUrls);
-                    ch.setSpeeds(newSpeeds);
-                    // 插到首位后原索引整体后移一位，保持指向原来在播的线路
-                    ch.setSourceIndex(urls.isEmpty() ? 0 : Math.min(idx, urls.size() - 1) + 1);
-                    restored++;
-                }
-            }
-        }
-        if (restored > 0) Timber.i("已补回 %d 条被测速剔除的置顶线路", restored);
-    }
-
     /** 当前 rawGroups 中所有线路都没有本轮测速结果的频道数 */
     private int countUntestedChannels(long roundStart) {
         List<ChannelGroup> groups = rawGroups;
@@ -2363,7 +2267,10 @@ public class ChannelManager {
         if (speedTestPersistedListener == listener) speedTestPersistedListener = null;
     }
 
+    public static final class DisplayUpdated {}
+
     private void notifySpeedTestPersisted() {
+        EventBus.getDefault().post(new DisplayUpdated());
         final Runnable l = speedTestPersistedListener;
         if (l == null) return;
         mainHandler.post(() -> {
@@ -2414,6 +2321,9 @@ public class ChannelManager {
                 if (channel == null) continue;
                 String name = channel.getChannelName();
                 if (name == null || name.trim().isEmpty()) continue;
+                channel = channel.displayCopy();
+                applySourcePrefs(channel);
+                if (abortedAt == 0) removeLowQualitySources(channel, roundStart);
                 String bestUrl = pickBestSource(channel, roundStart, abortedAt, byScore);
                 if (bestUrl == null || bestUrl.isEmpty()) {
                     // 该频道所有线路均无可用源：不写入节目列表
@@ -2884,8 +2794,10 @@ public class ChannelManager {
      */
     private void saveLastChannel(LiveChannel channel) {
         if (channel == null) return;
-        // 内存中同步记录，后续整表写库时不会把播放时间覆盖回 0
+        // 展示与原库已分离，保持两者最后播放时间一致。
         channel.setLastPlayTime(System.currentTimeMillis());
+        LiveChannel raw = findRawChannelByKey(channel.getKey());
+        if (raw != null) raw.setLastPlayTime(channel.getLastPlayTime());
         // 已有待执行任务时只替换目标频道，无需再提交
         if (pendingLastChannel.getAndSet(channel) != null) return;
         prefsExecutor.execute(() -> {
@@ -2962,15 +2874,15 @@ public class ChannelManager {
     /** 测速保留原库中暂时隐藏的频道，发现线路只加入副本，不污染订阅表。 */
     private ArrayList<LiveChannel> speedSnapshot() {
         List<Candidate> pool = discovered;
-        if (pool.isEmpty()) return getAllChannelsFlat();
-        return Candidate.speedSnapshot(rawGroups, pool, sourceBlacklist, System.currentTimeMillis());
+        ArrayList<LiveChannel> rows = Candidate.speedSnapshot(rawGroups, pool, sourceBlacklist, System.currentTimeMillis());
+        for (LiveChannel row : rows) applySourcePrefs(row);
+        return rows;
     }
 
     private LiveChannel speedTarget(LiveChannel target, LiveChannel raw) {
-        if (discovered.isEmpty()) return raw;
         String key = (raw != null ? raw : target).getKey();
         for (LiveChannel row : speedSnapshot()) if (key.equals(row.getKey())) return row;
-        return raw;
+        return null;
     }
 
     public interface PlaybackCleared { void accept(boolean ok); }

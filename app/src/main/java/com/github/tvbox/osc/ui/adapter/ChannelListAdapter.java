@@ -128,7 +128,7 @@ public class ChannelListAdapter extends RecyclerView.Adapter<ChannelListAdapter.
 
     /**
      * 某个频道的数据（测速值/线路数）在原地更新后只刷新它所在的条目；不在当前列表中则忽略。
-     * 按对象身份匹配：展示列表按引用持有频道。同样避开布局/滚动期。
+     * 测速快照与展示对象独立，使用分组和频道名匹配。只更新速度，线路在整轮结束后统一替换。
      */
     public void notifyChannelUpdated(LiveChannel channel) {
         if (channel == null) return;
@@ -137,7 +137,9 @@ public class ChannelListAdapter extends RecyclerView.Adapter<ChannelListAdapter.
             return;
         }
         for (int i = 0; i < channels.size(); i++) {
-            if (channels.get(i) == channel) {
+            LiveChannel displayed = channels.get(i);
+            if (displayed != null && displayed.getKey().equals(channel.getKey())) {
+                displayed.setBestSpeed(channel.getBestSpeed());
                 try {
                     notifyItemChanged(i);
                 } catch (Exception ignore) {

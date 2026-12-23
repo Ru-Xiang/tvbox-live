@@ -540,14 +540,44 @@
             android:textSize="13sp" />
 
         <!-- 测速操作按钮 -->
-        <CheckBox
-            android:id="@+id/cb_speed_incremental"
+        <RadioGroup
+            android:id="@+id/rg_speed_scope"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:focusable="true"
-            android:text="增量测速（复用近期结果，关闭后重新实测全部线路）"
-            android:textColor="@color/text_secondary"
-            android:textSize="16sp" />
+            android:orientation="vertical">
+            <RadioButton
+                android:id="@+id/rb_scope_full"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:focusable="true"
+                android:text="全量 · 重新验证全部候选，精测通过的线路"
+                android:textColor="@color/text_secondary"
+                android:textSize="16sp" />
+            <RadioButton
+                android:id="@+id/rb_scope_smart"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:focusable="true"
+                android:text="智能 · 按频道轮流分配约 2000 条线路"
+                android:textColor="@color/text_secondary"
+                android:textSize="16sp" />
+            <RadioButton
+                android:id="@+id/rb_scope_incremental"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:focusable="true"
+                android:text="增量 · 遍历全部候选，复用有效缓存"
+                android:textColor="@color/text_secondary"
+                android:textSize="16sp" />
+        </RadioGroup>
+
+        <TextView
+            android:id="@+id/tv_speed_report"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:textSize="14sp"
+            android:textColor="@color/text_secondary" />
 
         <LinearLayout
             android:layout_width="match_parent"

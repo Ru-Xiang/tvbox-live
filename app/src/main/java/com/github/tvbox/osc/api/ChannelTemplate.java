@@ -160,4 +160,24 @@ public class ChannelTemplate {
         }
         return result;
     }
+
+    /** 在低内存设备逐源排除模板外频道，避免等到全部订阅驻留内存才过滤。 */
+    List<ChannelGroup> matchingGroups(List<ChannelGroup> input) {
+        java.util.Set<String> keys = new java.util.HashSet<>();
+        for (TemplateItem item : items) keys.add(ChannelNameMatcher.normalizeKey(item.channelName));
+        List<ChannelGroup> out = new ArrayList<>();
+        for (ChannelGroup group : input) {
+            List<LiveChannel> rows = new ArrayList<>();
+            for (LiveChannel row : group.getChannels()) {
+                if (keys.contains(ChannelNameMatcher.normalizeKey(row.getChannelName()))) rows.add(row);
+            }
+            if (!rows.isEmpty()) {
+                ChannelGroup copy = new ChannelGroup(group.getGroupName());
+                copy.setChannels(rows);
+                out.add(copy);
+            }
+        }
+        return out;
+    }
+
 }

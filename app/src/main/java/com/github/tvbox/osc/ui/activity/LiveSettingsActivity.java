@@ -26,6 +26,7 @@ import com.github.tvbox.osc.api.ChannelManager;
 import com.github.tvbox.osc.service.BackgroundSpeedTestService;
 import com.github.tvbox.osc.service.ConfigHttpServer;
 import com.github.tvbox.osc.service.SpeedTestEngine;
+import com.github.tvbox.osc.service.SpeedReport;
 import com.github.tvbox.osc.ui.dialog.ScanConfigDialog;
 import com.github.tvbox.osc.util.ActivityCallbacks;
 import com.github.tvbox.osc.util.HawkConfig;
@@ -176,10 +177,12 @@ public class LiveSettingsActivity extends AppCompatActivity {
     }
 
     private void initViews() {
-        CheckBox incremental = findViewById(R.id.cb_speed_incremental);
-        incremental.setChecked(Hawk.get(HawkConfig.SPEED_INCREMENTAL, true));
-        incremental.setOnCheckedChangeListener((button, checked) ->
-                Hawk.put(HawkConfig.SPEED_INCREMENTAL, checked));
+        RadioGroup scope = findViewById(R.id.rg_speed_scope);
+        int[] ids = {R.id.rb_scope_full, R.id.rb_scope_smart, R.id.rb_scope_incremental};
+        scope.check(ids[SpeedReport.mode()]);
+        scope.setOnCheckedChangeListener((group, checked) -> {
+            for (int i = 0; i < ids.length; i++) if (checked == ids[i]) Hawk.put(SpeedReport.MODE, i);
+        });
         playbackFeedback = findViewById(R.id.cb_playback_feedback);
         findViewById(R.id.btn_clear_playback_history).setOnClickListener(v -> {
             String network = NetworkDefaults.metricKey();
@@ -1295,6 +1298,7 @@ public class LiveSettingsActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
+        showSpeedReport();
         // 订阅测速进度，用于在右上角展示（与播放页表现一致）
         try {
             if (!EventBus.getDefault().isRegistered(this)) {
@@ -1400,6 +1404,7 @@ public class LiveSettingsActivity extends AppCompatActivity {
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onSpeedTestProgress(BackgroundSpeedTestService.SpeedTestProgressEvent event) {
         if (isFinishing() || isDestroyed()) return;
+        if (!speedTestInTestPhase) showSpeedReport();
         speedTestInTestPhase = true;
         speedTestLastEventAt = SystemClock.elapsedRealtime();
         if (speedTestBar != null) speedTestBar.setVisibility(View.VISIBLE);
@@ -1430,6 +1435,7 @@ public class LiveSettingsActivity extends AppCompatActivity {
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onSpeedTestComplete(BackgroundSpeedTestService.SpeedTestCompleteEvent event) {
         if (isFinishing() || isDestroyed()) return;
+        showSpeedReport();
         speedTestInTestPhase = false;
         if (speedTestBar != null) speedTestBar.setVisibility(View.GONE);
         if (event.cancelled) return;
@@ -1473,6 +1479,7 @@ public class LiveSettingsActivity extends AppCompatActivity {
         if (isFinishing() || isDestroyed()) return;
         speedTestInTestPhase = false;
         if (speedTestBar != null) speedTestBar.setVisibility(View.GONE);
+        showSpeedReport();
         ToastUtil.show(this, "测速失败: " + event.errorMsg);
     }
 
@@ -1480,4 +1487,16 @@ public class LiveSettingsActivity extends AppCompatActivity {
         java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA);
         return sdf.format(new java.util.Date(timeMillis));
     }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onDisplayUpdated(ChannelManager.DisplayUpdated event) {
+        if (!isFinishing() && !isDestroyed()) showSpeedReport();
+    }
+
+    private void showSpeedReport() {
+        TextView report = findViewById(R.id.tv_speed_report);
+        if (report != null) report.setText(Hawk.get(SpeedReport.LAST, "测速诊断将在首次测速后显示")
+                + "\n当前播放列表 " + channelManager.getDisplaySourceCount() + " 条线路");
+    }
+
 }

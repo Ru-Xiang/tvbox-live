@@ -722,6 +722,13 @@ public class BackgroundSpeedTestService extends Service {
             }
 
             @Override
+            public void onSiteProgress(int current, int total) {
+                if (activeCallback != this) return;
+                postSpeedTestEvent(new SpeedTestPrepareEvent("正在验证站点可达性", current, total));
+                updateNotification("正在验证站点可达性", current, total);
+            }
+
+            @Override
             public void onProgress(int current, int total, String currentChannel) {
                 // 已取消/已被新一轮接管：在途任务的迟到进度不再刷新通知
                 if (activeCallback != this) return;
@@ -880,6 +887,16 @@ public class BackgroundSpeedTestService extends Service {
      * 若前台服务启动失败（部分 OEM 限制），自动回退到进程内直接测速。
      */
     public static void startSpeedTestWithReload(Context context) {
+        // 与订阅并行刷新；拉源收尾读取已验证的发现缓存，慢任务不阻塞手动测速。
+        try {
+            if (com.orhanobut.hawk.Hawk.get(com.github.tvbox.osc.discovery.Discovery.MERGE, true)
+                    && !com.github.tvbox.osc.discovery.NetworkDefaults.preferHttp()) {
+                com.github.tvbox.osc.discovery.Discovery.run(context.getApplicationContext());
+                com.github.tvbox.osc.discovery.RegionalLibrary.request(true, false);
+            }
+        } catch (RuntimeException e) {
+            Timber.w(e, "发现任务不可用，沿用已验证候选");
+        }
         Intent intent = new Intent(context, BackgroundSpeedTestService.class);
         intent.setAction(ACTION_START_TEST);
         intent.putExtra(EXTRA_RELOAD, true);
@@ -1028,6 +1045,12 @@ public class BackgroundSpeedTestService extends Service {
             @Override
             public void onError(String errorMsg) {
                 postSpeedTestEvent(new SpeedTestErrorEvent(errorMsg));
+            }
+
+            @Override
+            public void onSiteProgress(int current, int total) {
+                if (inProcessCallback != this) return;
+                postSpeedTestEvent(new SpeedTestPrepareEvent("正在验证站点可达性", current, total));
             }
 
             @Override

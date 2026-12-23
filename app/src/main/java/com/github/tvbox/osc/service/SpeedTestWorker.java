@@ -112,6 +112,11 @@ public class SpeedTestWorker extends Worker {
                             }
 
                             @Override
+                            public void onSiteProgress(int current, int total) {
+                                lastProgressAt.set(System.currentTimeMillis());
+                            }
+
+                            @Override
                             public void onProgress(int current, int total, String currentChannel) {
                                 // 后台运行，不需要 UI 更新；只记录推进时间
                                 lastProgressAt.set(System.currentTimeMillis());
@@ -124,11 +129,11 @@ public class SpeedTestWorker extends Worker {
                             }
                         };
                 myCallback.set(callback);
-                SpeedTestEngine.getInstance().testChannels(new ArrayList<>(channels), callback);
+                SpeedTestEngine.getInstance().testChannels(channels, callback);
             });
 
             // 基础等待 30 分钟；播放期间测速会限并发让带宽，整轮耗时变长，
-            // 只要仍在推进（最近 2 分钟内有线路测完）就继续等，最多 90 分钟
+            // 只要仍在推进（最近 2 分钟内有站点或线路测完）就继续等，最多 90 分钟
             long start = System.currentTimeMillis();
             long baseDeadline = start + TimeUnit.MINUTES.toMillis(30);
             long hardDeadline = start + TimeUnit.MINUTES.toMillis(90);

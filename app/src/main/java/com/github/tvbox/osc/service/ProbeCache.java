@@ -10,10 +10,11 @@ final class ProbeCache {
     interface Network { String current(); }
     private final Network network;
     private final int limit;
+    private int capacity;
     private final LinkedHashMap<String, SpeedTestResult> rows = new LinkedHashMap<>(256, 0.75f, true);
 
     ProbeCache(int limit, Network network) {
-        this.limit = limit;
+        this.limit = capacity = limit;
         this.network = network;
     }
 
@@ -23,13 +24,23 @@ final class ProbeCache {
         return url == null ? null : rows.get(SpeedRound.key(partition, url));
     }
 
+    /** 换轮时收回旧轮的临时容量，保留基础 LRU；本轮收尾排序前不能淘汰早期结果。 */
+    synchronized void beginFullRound(int planned) {
+        Iterator<String> keys = rows.keySet().iterator();
+        while (rows.size() > Math.max(limit, planned) && keys.hasNext()) {
+            keys.next();
+            keys.remove();
+        }
+        capacity = Math.max(limit, rows.size() + planned);
+    }
+
     synchronized void put(String url, SpeedTestResult row) {
         rows.put(SpeedRound.key(row.getMetricNetwork(), url), row);
-        if (rows.size() > limit) rows.remove(rows.keySet().iterator().next());
+        if (rows.size() > capacity) rows.remove(rows.keySet().iterator().next());
     }
 
     synchronized void remove(String url) { rows.remove(SpeedRound.key(network.current(), url)); }
-    synchronized void clear() { rows.clear(); }
+    synchronized void clear() { rows.clear(); capacity = limit; }
     synchronized int size() { return rows.size(); }
     synchronized ArrayList<SpeedTestResult> values() { return new ArrayList<>(rows.values()); }
 

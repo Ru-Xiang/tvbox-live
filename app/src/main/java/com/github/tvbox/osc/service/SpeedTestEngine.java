@@ -135,11 +135,13 @@ public class SpeedTestEngine {
                 MulticastUrl.udpxy(), MulticastCircuit.NETWORK.generation(),
                 Hawk.get(HawkConfig.SPEED_TEST_INTERVAL, HawkConfig.DEFAULT_SPEED_TEST_INTERVAL));
         final boolean force;
+        final int mode;
         volatile String network = NetworkDefaults.metricKey();
         boolean stale() { return probes.generation != MulticastCircuit.NETWORK.generation(); }
 
-        Round(SpeedTestCallback callback, boolean partial, boolean force) {
-            this.force = force;
+        Round(SpeedTestCallback callback, boolean partial, int mode) {
+            this.mode = mode;
+            this.force = mode == SpeedReport.FULL;
             this.callback = callback;
             this.partial = partial;
         }
@@ -148,7 +150,7 @@ public class SpeedTestEngine {
     /** 测速结果缓存最大条数（LRU，防止长时间运行后内存无界增长） */
     private static final int MAX_RESULT_CACHE = 4000;
 
-    /** 单轮测速最多测试的线路总数（按频道数均摊到每个频道） */
+    /** 智能模式逻辑线路预算，每频道至少一次机会。全量和增量不使用该预算 */
     private static final int MAX_TEST_LINES = 2000;
 
     /**
@@ -226,6 +228,8 @@ public class SpeedTestEngine {
         void onAllComplete(List<SpeedTestResult> results, long totalTime);
         /** 测速出错 */
         void onError(String errorMsg);
+        /** 预检以站点为单位，不能混入线路进度。 */
+        default void onSiteProgress(int current, int total) {}
         /** 测速进度更新 */
         void onProgress(int current, int total, String currentChannel);
         /** 测速被取消 */
@@ -419,7 +423,7 @@ public class SpeedTestEngine {
                 list = resultCache.values();
             }
             // 排序只用于超限时保留最新，未超限时可跳过，省掉一次全量排序。
-            // 上限（3000）大于单轮线路上限（2000），按 testTime 保留最新即可保证最近一整轮完整落盘
+            // 磁盘仍保留最近的有界历史；本轮全部结果保留在内存供收尾排序。
             int max = HawkConfig.SPEED_TEST_RESULT_CACHE_MAX;
             if (list.size() > max) {
                 // 按测试时间降序，超过上限时保留最新
@@ -522,11 +526,15 @@ public class SpeedTestEngine {
      *                也不做断网判定（见 Round#partial）
      */
     public void testChannels(List<LiveChannel> channels, SpeedTestCallback callback, boolean partial) {
-        testChannels(channels, callback, partial, partial || !Hawk.get(HawkConfig.SPEED_INCREMENTAL, true));
+        startChannels(channels, callback, partial, partial ? SpeedReport.FULL : SpeedReport.mode());
     }
 
     public void testChannels(List<LiveChannel> channels, SpeedTestCallback callback, boolean partial, boolean force) {
-        final Round round = new Round(callback, partial, force);
+        startChannels(channels, callback, partial, force || partial ? SpeedReport.FULL : SpeedReport.INCREMENTAL);
+    }
+
+    private void startChannels(List<LiveChannel> channels, SpeedTestCallback callback, boolean partial, int mode) {
+        final Round round = new Round(callback, partial, mode);
         final Round prev;
         // 同步登记新一轮：调用返回后 isRunning() 立即为 true（Service / EPG 延迟加载依赖这一点），
         // 且旧一轮收尾时发现自己已不是 currentRound，不会清除运行标记
@@ -755,45 +763,50 @@ public class SpeedTestEngine {
     /** 收集线路、创建本轮线程池并启动本轮测速线程（调用方已登记本轮并置位 isRunning） */
     private void startTestRound(List<LiveChannel> channels, final Round round) {
         final SpeedTestCallback callback = round.callback;
-        // 收集所有需要测试的URL。
-        // 为控制单轮测速时长，总线路数以 MAX_TEST_LINES 为上限，按频道数均摊每个频道的线路配额，
-        // 保证每个频道至少测1 条，不会整段跳过后面的频道。
-        int channelCount = channels.size();
-        int perChannel = Math.max(1, MAX_TEST_LINES / Math.max(1, channelCount));
-        // 任务按频道顺序排列，线程池先进先出：总是先测排在前面的频道，
-        // 每个频道的线路全部测完即单独更新该频道（见 onChannelTaskDone），不必等整轮结束
+        final SpeedReport report;
+        if (channels instanceof SpeedReport) report = (SpeedReport) channels;
+        else {
+            report = new SpeedReport("本地候选");
+            report.addAll(channels);
+        }
+        // 获取配置（对并发数做下限/上限兜底，防止 Hawk 脏数据导致
+        // Executors.newFixedThreadPool 抛 IllegalArgumentException）
+        int concurrencyRaw = Hawk.get(HawkConfig.SPEED_TEST_CONCURRENCY, HawkConfig.DEFAULT_SPEED_TEST_CONCURRENCY);
+        // 并发数兜底 + 低内存设备自动降级：每个测速线程都有独立堆栈和下载缓冲区，
+        // 低内存机型（小米盒子等）并发过高会叠加内存峰值导致 OOM/闪退。
+        final int concurrency = Math.max(1, Math.min(concurrencyRaw, adaptiveConcurrencyCap()));
+        int window = Math.min(PlaybackGate.isPlaying() ? PLAYBACK_MAX_CONCURRENT : 12, concurrency);
+        boolean ready = round.probes.survey.run(channels, round.probes,
+                newBackgroundPool(window, "SpeedSiteCheck"), window, SiteSurvey::tcp,
+                () -> round.cancelled.get() || round.stale(),
+                (done, total) -> {
+                    if (callback != null && !round.cancelled.get() && !round.stale())
+                        callback.onSiteProgress(done, total);
+                });
+        if (!ready) {
+            finishRound(round);
+            notifyCancelledQuietly(callback, 0, 0);
+            return;
+        }
         List<SpeedTestTask> tasks = new ArrayList<>();
-        // 同一频道对象在列表里重复出现时共用一个计数，避免提前判定"已测完"
         java.util.IdentityHashMap<LiveChannel, ChannelTracker> trackers = new java.util.IdentityHashMap<>();
-        for (LiveChannel channel : channels) {
-            if (channel == null) continue;
-            // 取一次线路列表快照，避免 size 与 get 之间列表被替换/修改
-            List<String> sourceUrls = channel.getSourceUrls();
-            if (sourceUrls == null) continue;
-            // 配额只算能 HTTP 测速的线路：RTSP/RTMP/组播直连等不可测速线路不发网络请求、瞬间出结果
-            // （UNTESTABLE），仍然入队以便记下状态，但不能占掉配额，否则排在它们后面的 HTTP 线路永远测不到
-            int size = sourceUrls.size();
-            int testable = 0;
+        final SpeedRound.Stats stats = round.probes.plan(channels,
+                round.mode == SpeedReport.SMART ? MAX_TEST_LINES : 0,
+                MulticastCircuit.NETWORK.blocked(android.os.SystemClock.elapsedRealtime()),
+                (channel, logical, url, index) -> {
             ChannelTracker tracker = trackers.get(channel);
-            for (int i = 0; i < size; i++) {
-                String logical = sourceUrls.get(i);
-                if (logical == null || logical.isEmpty()) continue;
-                if (testable >= perChannel) break;
-                boolean admitted = false;
-                for (String url : round.probes.targets(logical)) {
-                    if (!round.probes.schedule(url)) continue;
-                    if (tracker == null) {
-                        tracker = new ChannelTracker();
-                        trackers.put(channel, tracker);
-                    }
-                    tracker.remaining.incrementAndGet();
-                    tracker.verifyPending++;
-                    tasks.add(new SpeedTestTask(channel, logical, url, i, tracker));
-                    admitted = true;
-                }
-                // 同一逻辑源的原生与代理必须一起纳入配额。
-                if (admitted) testable++;
+            if (tracker == null) {
+                tracker = new ChannelTracker();
+                trackers.put(channel, tracker);
             }
+            tracker.remaining.incrementAndGet();
+            tracker.verifyPending++;
+            tasks.add(new SpeedTestTask(channel, logical, url, index, tracker));
+        });
+        if (round.cancelled.get() || round.stale()) {
+            finishRound(round);
+            notifyCancelledQuietly(callback, 0, 0);
+            return;
         }
         final int channelTotal = trackers.size();
         final AtomicInteger channelsDone = new AtomicInteger(0);
@@ -826,24 +839,20 @@ public class SpeedTestEngine {
 
         final int totalCount = tasks.size();
         round.total = totalCount;
-        Timber.i("开始测速: %d 个频道, %d 个源(每频道上限 %d)", channelCount, totalCount, perChannel);
+        if (!round.partial && totalCount > 0) resultCache.beginFullRound(totalCount);
+        if (!round.partial) report.publish((totalCount == 0 ? "没有可测地址 · " : "准备中 · ") + report.summary(round.mode, stats));
 
         if (totalCount == 0) {
             finishRound(round);
             if (round.superseded) {
                 notifyCancelledQuietly(callback, 0, 0);
             } else if (callback != null) {
-                callback.onError("没有可测速的线路");
+                callback.onError(stats.sites > 0 && stats.blocked == stats.sites
+                        ? "所有站点均两次不可达，请检查网络后重试" : "没有可测速的线路");
             }
             return;
         }
 
-        // 获取配置（对并发数做下限/上限兜底，防止 Hawk 脏数据导致
-        // Executors.newFixedThreadPool 抛 IllegalArgumentException）
-        int concurrencyRaw = Hawk.get(HawkConfig.SPEED_TEST_CONCURRENCY, HawkConfig.DEFAULT_SPEED_TEST_CONCURRENCY);
-        // 并发数兜底 + 低内存设备自动降级：每个测速线程都有独立堆栈和下载缓冲区，
-        // 低内存机型（小米盒子等）并发过高会叠加内存峰值导致 OOM/闪退。
-        final int concurrency = Math.max(1, Math.min(concurrencyRaw, adaptiveConcurrencyCap()));
         int timeoutRaw = Hawk.get(HawkConfig.SPEED_TEST_TIMEOUT, HawkConfig.DEFAULT_SPEED_TEST_TIMEOUT);
         final int timeout = timeoutRaw > 0 ? timeoutRaw : HawkConfig.DEFAULT_SPEED_TEST_TIMEOUT;
 
@@ -916,6 +925,8 @@ public class SpeedTestEngine {
                         if (cancelled.get() || round.stale() || round.finished) return;
 
                         allResults.add(result);
+                        if (cached) report.cached.incrementAndGet();
+                        if (result.isAvailable()) report.valid.incrementAndGet();
                         if (!cached) liveResults.add(result);
                         // udpxy 代理忙、没测成：已有旧结果时保留旧结果与速度，不用"不可测速"覆盖
                         final boolean keepPrev = UDPXY_BUSY_MSG.equals(result.getErrorMsg())
@@ -1027,9 +1038,7 @@ public class SpeedTestEngine {
                 }
             }
             final Finisher fin = new Finisher();
-            final HostBook hosts = new HostBook();
-            final List<Deferred> deferred = Collections.synchronizedList(new ArrayList<Deferred>());
-            final List<Future<?>> recheckFollowups = Collections.synchronizedList(new ArrayList<Future<?>>());
+            final SiteGate hosts = new SiteGate();
             ChannelManager cmTmp = null;
             try {
                 cmTmp = ChannelManager.getInstance(App.getInstance());
@@ -1039,12 +1048,11 @@ public class SpeedTestEngine {
 
             /**
              * 验证 → 挑候选 → 串行实测 的调度。
-             * 每个频道的线路全部验证完（延后复核的除外）后，验证通过的按 CANDIDATE_ORDER 排序，
+             * 每个频道的线路全部验证完后，验证通过的按 CANDIDATE_ORDER 排序，
              * 只把前 MEASURE_TOP_K 条交给实测；实测不合格的按序补测，凑够 K 条可用后其余记为本轮未测
              */
             final class Scheduler {
-                /** @param countsPending 是否计入频道的 verifyPending（末尾复核的线路已在延后时扣除） */
-                void onVerified(SpeedTestTask task, SpeedTestResult checked, boolean countsPending) {
+                void onVerified(SpeedTestTask task, SpeedTestResult checked) {
                     if (cancelled.get()) return;
                     ChannelTracker tr = task.tracker;
                     if (checked.isAvailable()) {
@@ -1053,18 +1061,14 @@ public class SpeedTestEngine {
                         SpeedTestResult prev = resultCache.get(task.url);
                         // 整轮测速：近期实测过且结果良好的线路，验证能连上后直接沿用上次的速度与倍率，不再实测
                         // （单频道测速是用户主动要求，总是完整实测）
-                        SpeedTestResult reused = round.probes.reusable(prev, System.currentTimeMillis(), round.force)
+                        SpeedTestResult reused = round.probes.reusable(prev, System.currentTimeMillis(), round.mode != SpeedReport.INCREMENTAL)
                                 ? reuseRecent(prev, checked) : null;
                         if (reused != null) {
                             fin.finish(task, reused);
                             synchronized (tr) {
                                 tr.measuredOk++;
                             }
-                            if (countsPending) {
-                                verifyDone(tr);
-                            } else {
-                                pump(tr);
-                            }
+                            verifyDone(tr);
                             return;
                         }
                         int prevScore = prev != null && prev.isAvailable() ? prev.getQualityScore() : -1;
@@ -1075,17 +1079,15 @@ public class SpeedTestEngine {
                         // 验证未通过（含不可测速的流式协议）：直接记为结果，不进实测
                         fin.finish(task, checked);
                     }
-                    if (countsPending) {
-                        verifyDone(tr);
-                    } else {
-                        pump(tr);
-                    }
+                    verifyDone(tr);
                 }
 
-                /** 延后到末尾按主机复核（死主机上的线路、建连超时的线路） */
-                void defer(SpeedTestTask task, String host) {
-                    deferred.add(new Deferred(task, host));
-                    verifyDone(task.tracker);
+                void skipSite(SpeedTestTask task) {
+                    report.skipped.incrementAndGet();
+                    SpeedTestResult skip = new SpeedTestResult(task.url, task.channel.getChannelName());
+                    skip.setFailureType(UNTESTABLE);
+                    skip.setErrorMsg("同站点两次建连失败，本轮跳过");
+                    fin.finishUnmeasured(task, skip);
                 }
 
                 void verifyDone(ChannelTracker tr) {
@@ -1129,12 +1131,18 @@ public class SpeedTestEngine {
                         measureFutures.add(measurePool.submit(() -> {
                             boolean ok = false;
                             try {
-                                if (cancelled.get()) return;
+                                if (cancelled.get() || round.stale()) return;
                                 if (!waitWhilePlaybackBuffering(cancelled)) return;
+                                SiteGate.Site site = hosts.site(hostKeyOf(task.url));
+                                if (site.blocked()) {
+                                    skipSite(task);
+                                    return;
+                                }
                                 // RTSP / RTMP / 组播直连：验证阶段已完整探测过（拉流、码率、画面），直接用验证结论，
                                 // 不再连第二次（第二次结果还可能覆盖验证结论）
                                 SpeedTestResult result;
                                 if (StreamProbe.canProbe(task.url)) {
+                                    report.measured.incrementAndGet();
                                     result = c.verified;
                                 } else {
                                     // HLS 独占（写锁），推流类共享（读锁）；公平锁保证 HLS 不会被饿死。
@@ -1145,10 +1153,15 @@ public class SpeedTestEngine {
                                             ? measureLock.writeLock() : measureLock.readLock();
                                     lock.lockInterruptibly();
                                     try {
-                                        if (cancelled.get()) return;
+                                        if (cancelled.get() || round.stale()) return;
+                                        if (site.blocked()) {
+                                            skipSite(task);
+                                            return;
+                                        }
+                                        report.measured.incrementAndGet();
                                         result = withTimeoutRetry(
                                                 () -> performSpeedTest(task.url, name, timeout),
-                                                cancelled, task.url);
+                                                cancelled, task.url, site);
                                     } finally {
                                         lock.unlock();
                                     }
@@ -1177,76 +1190,6 @@ public class SpeedTestEngine {
                     pump(tr);
                 }
 
-                /**
-                 * 末尾复核一个主机：先用较宽的建连超时验证一条代表线路。
-                 * 代表线路仍在<b>这个主机</b>上建连失败（主机确实连不上）：同主机线路全部记为同类失败，不再逐条等超时；
-                 * 否则（连上了，或失败在别的主机上，如重定向后的边缘节点）：其余线路重新交回验证池并发正常验证，
-                 * 同样用较宽的建连超时（慢连接主机正是在验证阶段被 3 秒上限截掉的）
-                 */
-                void recheckHost(String hostKey, List<SpeedTestTask> lines) {
-                    if (cancelled.get() || lines.isEmpty()) return;
-                    if (!waitWhilePlaybackBuffering(cancelled)) return;
-                    boolean permit = acquirePlaybackPermit(cancelled, measureBudgetMs);
-                    SpeedTestTask rep = lines.get(0);
-                    SpeedTestResult r;
-                    ConnectInfo ci = new ConnectInfo();
-                    try {
-                        if (cancelled.get() || Thread.currentThread().isInterrupted()) return;
-                        r = verifyLine(rep.url, rep.channel.getChannelName(), timeout, RECHECK_CONNECT_CAP_MS, ci);
-                    } catch (Throwable t) {
-                        for (SpeedTestTask x : lines) fin.fail(x, t);
-                        return;
-                    } finally {
-                        if (permit) PLAYBACK_PERMITS.release();
-                    }
-                    if (cancelled.get()) return;
-                    boolean hostDown = !r.isAvailable() && ci.failKind != null
-                            && hostKey != null && hostKey.equals(ci.failHost);
-                    decided(rep, r);
-                    for (int i = 1; i < lines.size(); i++) {
-                        if (cancelled.get()) return;
-                        final SpeedTestTask t = lines.get(i);
-                        if (hostDown) {
-                            decided(t, hostDownResult(t, r));
-                            continue;
-                        }
-                        try {
-                            recheckFollowups.add(pool.submit(() -> {
-                                boolean done = false;
-                                try {
-                                    if (cancelled.get()) return;
-                                    if (!waitWhilePlaybackBuffering(cancelled)) return;
-                                    boolean p2 = acquirePlaybackPermit(cancelled, measureBudgetMs);
-                                    SpeedTestResult x;
-                                    try {
-                                        if (cancelled.get() || Thread.currentThread().isInterrupted()) return;
-                                        x = withTimeoutRetry(() -> verifyLine(t.url, t.channel.getChannelName(), timeout,
-                                                RECHECK_CONNECT_CAP_MS, null), cancelled, t.url);
-                                    } finally {
-                                        if (p2) PLAYBACK_PERMITS.release();
-                                    }
-                                    if (cancelled.get()) return;
-                                    done = true;
-                                    onVerified(t, x, false);
-                                } catch (Throwable e) {
-                                    if (!done) fin.fail(t, e);
-                                    else Timber.w(e, "复核线路收尾异常: %s", t.url);
-                                }
-                            }));
-                        } catch (java.util.concurrent.RejectedExecutionException rejected) {
-                            if (!cancelled.get()) fin.fail(t, rejected);
-                        }
-                    }
-                }
-
-                /** 复核得出结论：交给 onVerified；收尾中途异常不再重复收尾 */
-                private void decided(SpeedTestTask t, SpeedTestResult x) {
-                    try {
-                        onVerified(t, x, false);
-                    } catch (Throwable e) {
-                        Timber.w(e, "复核线路收尾异常: %s", t.url);
-                    }
-                }
             }
             final Scheduler sched = new Scheduler();
 
@@ -1263,8 +1206,16 @@ public class SpeedTestEngine {
                                 cancelled.set(true);
                                 return;
                             }
+                            final String host = hostKeyOf(task.url);
+                            SiteGate.Site site = hosts.site(host);
+                            if (site.blocked()) {
+                                decided = true;
+                                sched.skipSite(task);
+                                sched.verifyDone(task.tracker);
+                                return;
+                            }
                             SpeedTestResult prior = resultCache.get(task.url);
-                            if (round.probes.reusable(prior, startTime, round.force)
+                            if (round.probes.reusable(prior, startTime, round.mode != SpeedReport.INCREMENTAL)
                                     && !isPinnedQuietly(cm, task.channel, task.logical)
                                     && !LiveChannel.isPlayingUrl(task.channel, task.logical)) {
                                 decided = true;
@@ -1272,14 +1223,6 @@ public class SpeedTestEngine {
                                 sched.verifyDone(task.tracker);
                                 return;
                             }
-                            // 已判死的主机：不再逐条等建连超时，延后到末尾按主机复核
-                            final String host = hostKeyOf(task.url);
-                            if (hosts.isDead(host)) {
-                                decided = true;
-                                sched.defer(task, host);
-                                return;
-                            }
-
                             // 给正在观看的直播让带宽：卡顿缓冲时先暂缓，播放中限制同时验证的线路数
                             if (!waitWhilePlaybackBuffering(cancelled)) return;
                             boolean permit = acquirePlaybackPermit(cancelled, measureBudgetMs);
@@ -1289,35 +1232,36 @@ public class SpeedTestEngine {
                             }
                             final String name = task.channel.getChannelName();
                             SpeedTestResult checked = null;
-                            String deferHost = null;
                             try {
-                                // 第一阶段：验证线路可用性。建连超时不立即重试（实测立即重试几乎从不恢复），
-                                // 延后到末尾按主机复核；连上之后的超时（读取慢）仍按配置立即重试
                                 int maxRetry = Hawk.get(HawkConfig.SPEED_TEST_RETRY, HawkConfig.DEFAULT_SPEED_TEST_RETRY);
                                 for (int attempt = 0; ; attempt++) {
+                                    if (!site.enter()) break;
                                     ConnectInfo ci = new ConnectInfo();
-                                    checked = verifyLine(task.url, name, timeout, VERIFY_CONNECT_CAP_MS, ci);
-                                    hosts.record(ci);
-                                    if (attempt > 0) checked.setRetried(true);
-                                    if (!checked.isAvailable() && "TIMEOUT".equals(ci.failKind)) {
-                                        // 按实际连不上的主机分组复核（可能是重定向后的边缘节点，而非线路本身的主机）
-                                        deferHost = ci.failHost;
-                                        break;
+                                    try {
+                                        if (cancelled.get() || round.stale()) return;
+                                        if (attempt == 0) report.verified.incrementAndGet();
+                                        checked = verifyLine(task.url, name, timeout,
+                                                site.confirming() ? RECHECK_CONNECT_CAP_MS : VERIFY_CONNECT_CAP_MS, ci);
+                                    } finally {
+                                        // 只记录入口本身的建连失败，重定向、分片和 HTTP 状态不能误伤入口。
+                                        site.leave(host != null && ci.okHosts.contains(host),
+                                                host != null && host.equals(ci.failHost) && ci.failKind != null);
                                     }
-                                    if (attempt >= maxRetry || cancelled.get() || !checked.isTimeoutFailure()) break;
-                                    Timber.d("超时重试 %d/%d: %s", attempt + 1, maxRetry, task.url);
+                                    if (attempt > 0) checked.setRetried(true);
+                                    if (attempt >= maxRetry || cancelled.get() || !checked.isTimeoutFailure()
+                                            || site.blocked()) break;
                                 }
                             } finally {
                                 if (permit) PLAYBACK_PERMITS.release();
                             }
                             if (cancelled.get()) return;
-                            // 此后已交出结论：收尾中途的异常不能再把这条线路收尾一次、或重复扣减待验证计数
                             decided = true;
-                            if (deferHost != null) {
-                                sched.defer(task, deferHost);
+                            if (checked == null) {
+                                sched.skipSite(task);
+                                sched.verifyDone(task.tracker);
                                 return;
                             }
-                            sched.onVerified(task, checked, true);
+                            sched.onVerified(task, checked);
                         } catch (Throwable t) {
                             if (!decided) {
                                 fin.fail(task, t);
@@ -1328,6 +1272,13 @@ public class SpeedTestEngine {
                         }
                     });
                     futures.add(future);
+                    // 限制排队中的 Future 数量，保持一轮统一的去重、断网判定与进度。
+                    if (futures.size() >= Math.max(32, concurrency * 4)) {
+                        for (Future<?> queued : futures) {
+                            if (!awaitTask(queued, awaitMs, cancelled)) break;
+                        }
+                        futures.clear();
+                    }
                 }
 
                 // 等待所有任务完成
@@ -1340,52 +1291,6 @@ public class SpeedTestEngine {
                         break;
                     }
                 }
-                // 末尾复核延后的线路：按主机分组，每个主机一个任务（主机之间并发）
-                if (keepWaiting && !cancelled.get()) {
-                    java.util.LinkedHashMap<String, List<SpeedTestTask>> groups = new java.util.LinkedHashMap<>();
-                    synchronized (deferred) {
-                        for (Deferred d : deferred) {
-                            String k = d.host != null ? d.host : d.task.url;
-                            List<SpeedTestTask> g = groups.get(k);
-                            if (g == null) {
-                                g = new ArrayList<>();
-                                groups.put(k, g);
-                            }
-                            g.add(d.task);
-                        }
-                    }
-                    if (!groups.isEmpty()) {
-                        Timber.i("末尾复核 %d 个主机上的 %d 条延后线路", groups.size(), deferred.size());
-                    }
-                    List<Future<?>> rechecks = new ArrayList<>();
-                    for (final Map.Entry<String, List<SpeedTestTask>> g : groups.entrySet()) {
-                        if (cancelled.get()) break;
-                        try {
-                            rechecks.add(pool.submit(() -> sched.recheckHost(g.getKey(), g.getValue())));
-                        } catch (java.util.concurrent.RejectedExecutionException ignore) {
-                            break;
-                        }
-                    }
-                    for (Future<?> f : rechecks) {
-                        if (!awaitTask(f, awaitMs, cancelled)) {
-                            keepWaiting = false;
-                            break;
-                        }
-                    }
-                    // 代表线路连上的主机：其余线路已交回验证池并发验证，等它们出结论
-                    if (keepWaiting) {
-                        List<Future<?>> follow;
-                        synchronized (recheckFollowups) {
-                            follow = new ArrayList<>(recheckFollowups);
-                        }
-                        for (Future<?> f : follow) {
-                            if (!awaitTask(f, awaitMs, cancelled)) {
-                                keepWaiting = false;
-                                break;
-                            }
-                        }
-                    }
-                }
                 // 实测串行执行，按提交顺序逐个等待；实测不合格会补交候选，列表可能在等待中继续增长
                 if (keepWaiting) {
                     int idx = 0;
@@ -1393,7 +1298,7 @@ public class SpeedTestEngine {
                         Future<?> f;
                         synchronized (measureFutures) {
                             if (idx >= measureFutures.size()) break;
-                            f = measureFutures.get(idx++);
+                            f = measureFutures.set(idx++, null);
                         }
                         if (!awaitTask(f, awaitMs, cancelled)) break;
                     }
@@ -1488,6 +1393,8 @@ public class SpeedTestEngine {
                 // 持久化缓存（取消时也保存已完成的部分结果；finally 中还会兜底再存一次）
                 persistCacheToHawk();
 
+                if (!round.partial && !round.superseded) report.publish((roundCancelled ? "已取消 · " : downRound ? "网络异常，未应用 · " : "完成 · ")
+                        + report.summary(round.mode, stats));
                 // 回调前对结果做快照拷贝，避免调用方遍历时后台仍有 in-flight 任务写入导致
                 // ConcurrentModificationException；回调本身用 try/catch 包裹，防止调用方异常
                 // 影响引擎收尾（persist/shutdown）。
@@ -1845,10 +1752,10 @@ public class SpeedTestEngine {
     private static final int MEASURE_CONNECT_CAP_MS = 8000;
     /**
      * 验证阶段单次建连的超时上限。实测抽样：能连上的线路建连 p99 约 1.2 秒、没有超过 2 秒的；
-     * 连不上的基本是死主机，等满 5 秒纯属浪费。被误判的慢连接在末尾复核时还有一次 5 秒的机会
+     * 连不上的基本是死主机，等满 5 秒纯属浪费。首次失败后，下一次验证放宽到 5 秒
      */
     private static final int VERIFY_CONNECT_CAP_MS = 3000;
-    /** 末尾复核死主机时的建连超时上限 */
+    /** 确认站点是否可达时的建连超时上限 */
     private static final int RECHECK_CONNECT_CAP_MS = 5000;
 
     /** 一次验证中各请求的建连结果：哪些 host:port 连上了、哪个在建连阶段失败及失败类型 */
@@ -2056,7 +1963,7 @@ public class SpeedTestEngine {
         result.setDetailed(true);
         long deadline = System.currentTimeMillis() + Math.max(2, timeoutSeconds) * 1000L;
         StreamProbe.Outcome o = StreamProbe.probe(urlStr, deadline, allowCached);
-        // 建连结果交给按主机熔断：RTMP/RTSP 服务器整台挂掉时，同主机的其余线路延后复核，不再逐条等超时
+        // 建连结果交给按主机熔断：RTMP/RTSP 服务器整台挂掉时，跳过同站剩余线路
         // （组播没有"主机"，不参与）
         if (connectInfo != null && !StreamProbe.isMulticastDirect(urlStr)) {
             String hk = hostKeyOf(urlStr);
@@ -2866,7 +2773,7 @@ public class SpeedTestEngine {
     }
 
     /** 线路地址的 host:port（小写，缺省端口按协议补全）；解析失败返回 null */
-    private static String hostKeyOf(String url) {
+    static String hostKeyOf(String url) {
         if (url == null) return null;
         String play = StreamUrl.transportUrl(url);
         if (play == null) return null;
@@ -2880,13 +2787,13 @@ public class SpeedTestEngine {
                 java.net.URI u = new java.net.URI(play.trim());
                 String host = u.getHost();
                 if (host == null || host.isEmpty()) return null;
-                return host.toLowerCase(Locale.ROOT) + ":" + (u.getPort() > 0 ? u.getPort() : defPort);
+                return u.getScheme().toLowerCase(Locale.ROOT) + "://" + host.toLowerCase(Locale.ROOT) + ":" + (u.getPort() > 0 ? u.getPort() : defPort);
             }
             URL u = new URL(play);
             String host = u.getHost();
             if (host == null || host.isEmpty()) return null;
             int port = u.getPort() >= 0 ? u.getPort() : u.getDefaultPort();
-            return host.toLowerCase(Locale.ROOT) + ":" + port;
+            return u.getProtocol().toLowerCase(Locale.ROOT) + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
         } catch (Exception e) {
             return null;
         }
@@ -3670,26 +3577,13 @@ public class SpeedTestEngine {
         }, name));
     }
 
-    /** 同主机代表线路复核仍连不上时，其余线路的失败结果（与代表线路同一失败类型，断网判定口径不变） */
-    private static SpeedTestResult hostDownResult(SpeedTestTask t, SpeedTestResult rep) {
-        SpeedTestResult r = new SpeedTestResult(t.url, t.channel.getChannelName());
-        r.setDetailed(true);
-        r.setAvailable(false);
-        r.setStatus(3);
-        r.setLatency(-1);
-        r.setFailureType(rep.getFailureType());
-        r.setErrorMsg("同主机线路连接失败: " + rep.getErrorMsg());
-        r.setTestTime(System.currentTimeMillis());
-        return r;
-    }
-
     /** 执行一次尝试，仅对超时失败按配置次数重试（对齐 ISEP：确定无效的源不浪费资源重试） */
     private static SpeedTestResult withTimeoutRetry(java.util.concurrent.Callable<SpeedTestResult> attempt,
-                                                    AtomicBoolean cancelled, String url) throws Exception {
+                                                    AtomicBoolean cancelled, String url, SiteGate.Site site) throws Exception {
         SpeedTestResult result = attempt.call();
         int maxRetry = Hawk.get(HawkConfig.SPEED_TEST_RETRY, HawkConfig.DEFAULT_SPEED_TEST_RETRY);
         int retry = 0;
-        while (retry < maxRetry && !cancelled.get() && result.isTimeoutFailure()) {
+        while (retry < maxRetry && !cancelled.get() && !site.blocked() && result.isTimeoutFailure()) {
             retry++;
             Timber.d("超时重试 %d/%d: %s", retry, maxRetry, url);
             result = attempt.call();
@@ -3797,48 +3691,6 @@ public class SpeedTestEngine {
      * 最终仍按"单频道最多线路"裁剪。K 大于该上限，留出余量挑出最好的几条
      */
     private static final int MEASURE_TOP_K = 10;
-
-    /**
-     * 本轮的主机健康表（只用于验证阶段）：同一 host:port 连续 HOST_DEAD_AFTER 次在建连阶段失败即判为死主机，
-     * 该主机的其余线路不再逐条等超时，延后到末尾按主机复核一次。任一请求连上即清零
-     */
-    private static final int HOST_DEAD_AFTER = 2;
-
-    private static final class HostBook {
-        private final java.util.Map<String, Integer> fails = new java.util.HashMap<>();
-        private final java.util.Set<String> dead = new java.util.HashSet<>();
-
-        synchronized boolean isDead(String host) {
-            return host != null && dead.contains(host);
-        }
-
-        synchronized void record(ConnectInfo ci) {
-            if (ci == null) return;
-            synchronized (ci.okHosts) {
-                for (String h : ci.okHosts) {
-                    fails.remove(h);
-                    dead.remove(h);
-                }
-            }
-            String h = ci.failHost;
-            if (h == null) return;
-            Integer n = fails.get(h);
-            int c = n == null ? 1 : n + 1;
-            fails.put(h, c);
-            if (c >= HOST_DEAD_AFTER) dead.add(h);
-        }
-    }
-
-    /** 延后到末尾复核的线路 */
-    private static final class Deferred {
-        final SpeedTestTask task;
-        final String host;
-
-        Deferred(SpeedTestTask task, String host) {
-            this.task = task;
-            this.host = host;
-        }
-    }
 
     public static final String FAILURE_UNSUPPORTED = UNTESTABLE, FAILURE_HIGH_LATENCY = "HIGH_LATENCY";
     private final PlaybackHistory history = new PlaybackHistory();

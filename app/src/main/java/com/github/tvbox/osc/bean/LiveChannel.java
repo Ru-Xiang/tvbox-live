@@ -145,18 +145,11 @@ public class LiveChannel implements Serializable {
         return false;
     }
 
-    /**
-     * 单频道线路数硬上限。
-     *
-     * <p>测速需要覆盖全部线路，因此解析阶段不按用户的"最大线路数"裁剪；
-     * 但热门频道（如 CCTV-1）跨数十个源可累积上万条线路，
-     * 会让内存峰值与测速耗时失控（低内存盒子直接 OOM）。
-     * 这里设一个远高于实际需要、又能防止失控的上限。
-     */
+    /** 单频道测速上限，仅在全库站点预检之后应用。 */
     public static final int MAX_SOURCE_URLS = 200;
 
     /**
-     * 添加播放源（O(1) 去重，超过硬上限后忽略）。
+     * 添加播放源（O(1) 去重）。
      *
      * <p>去重口径与 {@link ChannelDeduper#lineKey} 一致：按实际请求的地址比较，
      * 只是 '$标签' 不同的同一路流（跨源合并时 "url$电信" / "url$联通" / "url"）视为同一条线路，保留先到的原始串。
@@ -211,7 +204,6 @@ public class LiveChannel implements Serializable {
             }
             // 两条请求头不同：并存（见上）
         }
-        if (sourceUrls.size() >= MAX_SOURCE_URLS) return;
         urlSet.add(key);
         if (first == null) playIndex.put(play, url);
         sourceUrls.add(url);
@@ -704,4 +696,48 @@ public class LiveChannel implements Serializable {
         }));
     }
 
+
+    /** 仅用于已排序的展示副本。置顶及正在播放的线路优先保留，速度与索引一起调整。 */
+    public synchronized boolean trimDisplay(int urlsLimit, String pinned) {
+        List<String> urls = this.getSourceUrls();
+        if (urlsLimit <= 0 || urls == null || urls.size() <= urlsLimit) return false;
+        // 裁剪前记下当前线路：重排时只有正在播放的频道（播放提示）索引非 0，
+        // 一律复位 0 会让它的索引指向播放器并未在播的线路（稳定线路记录/自动换源错位）
+        String cur = this.getCurrentSourceUrl();
+        // 保留下标：前 urlsLimit 条；用户置顶的线路排在上限之外时换掉最后一条保留，
+        // 否则置顶线路被裁掉、置顶偏好随之静默失效
+        List<Integer> keepIdx0 = new ArrayList<>(urlsLimit);
+        for (int i = 0; i < urlsLimit; i++) keepIdx0.add(i);
+        int pinnedIdx = pinned == null ? -1 : urls.indexOf(pinned);
+        if (pinnedIdx >= urlsLimit) keepIdx0.set(urlsLimit - 1, pinnedIdx);
+        // 正在播放的线路排在上限之外时，换掉最后一个非置顶的保留位：
+        // 否则卡断时"原线路重连"找不到它，只能换线。上限只有 1 条时首条优先，不做替换
+        if (urlsLimit >= 2) {
+            int playingIdx = -1;
+            for (int i = urlsLimit; i < urls.size(); i++) {
+                if (LiveChannel.isPlayingUrl(this, urls.get(i))) {
+                    playingIdx = i;
+                    break;
+                }
+            }
+            if (playingIdx >= 0 && !keepIdx0.contains(playingIdx)) {
+                int slot = keepIdx0.get(urlsLimit - 1) == pinnedIdx ? urlsLimit - 2 : urlsLimit - 1;
+                keepIdx0.set(slot, playingIdx);
+            }
+        }
+        List<String> kept = new ArrayList<>(urlsLimit);
+        for (int i : keepIdx0) kept.add(urls.get(i));
+        List<Double> speeds = this.getSpeeds();
+        this.setSourceUrls(kept);
+        if (speeds != null && speeds.size() == urls.size()) {
+            List<Double> keptSpeeds = new ArrayList<>(urlsLimit);
+            for (int i : keepIdx0) keptSpeeds.add(speeds.get(i));
+            this.setSpeeds(keptSpeeds);
+        } else if (speeds != null && speeds.size() > urlsLimit) {
+            this.setSpeeds(new ArrayList<>(speeds.subList(0, urlsLimit)));
+        }
+        int keepIdx = cur == null ? -1 : kept.indexOf(cur);
+        this.setSourceIndex(keepIdx >= 0 ? keepIdx : 0);
+        return true;
+    }
 }

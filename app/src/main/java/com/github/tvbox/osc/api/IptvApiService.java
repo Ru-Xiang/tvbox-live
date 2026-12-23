@@ -164,6 +164,16 @@ public class IptvApiService {
      * 那样每轮都会被误判为受损（新结果永远不被采用、每次启动都全量重拉、失效域名永不清理）。
      */
     private volatile boolean lastFetchDegraded = false;
+    private volatile boolean missingSubscription, templateFailed;
+    public boolean templateFailed() { return templateFailed; }
+    private volatile String fetchSummary = "";
+    public String fetchSummary() { return fetchSummary; }
+
+    private static int lineCount(List<ChannelGroup> groups) {
+        int size = 0;
+        for (ChannelGroup group : groups) for (LiveChannel row : group.getChannels()) size += row.getSourceCount();
+        return size;
+    }
 
     /**
      * 上次拉取成功的外部源（URL 的 hashCode 十六进制，逗号分隔）。
@@ -761,6 +771,9 @@ public class IptvApiService {
             return;
         }
         lastFetchDegraded = false;
+        missingSubscription = false;
+        templateFailed = false;
+        fetchSummary = "";
         Thread worker = new Thread(() -> {
             ExecutorService pool = null;
             try {
@@ -840,7 +853,11 @@ public class IptvApiService {
                 // 数十个源累加起来"正在获取直播源"会卡上好几分钟。这里用滑动窗口
                 // 最多领先合并游标 window 个源预取，合并顺序与结果仍与串行完全一致；
                 // 窗口大小同时限制了"已下载未合并"结果的堆驻留量（低内存设备收紧）。
-                int window = isLowMemoryDevice() ? SOURCE_FETCH_CONCURRENCY_LOW : SOURCE_FETCH_CONCURRENCY;
+                boolean lowMemory = isLowMemoryDevice();
+                int window = lowMemory ? 1 : SOURCE_FETCH_CONCURRENCY;
+                int received = 0;
+                ChannelTemplate template = loadActiveTemplate();
+                Set<String> tracked = new HashSet<>(rawCustomUrls);
                 if (totalSteps > 0) {
                     pool = Executors.newFixedThreadPool(Math.min(window, totalSteps), r -> {
                         Thread t = new Thread(r, "SourceFetch");
@@ -895,14 +912,18 @@ public class IptvApiService {
                                 + srcUrl);
                         // 单个请求受 callTimeout 约束，get() 不会无限期阻塞
                         List<ChannelGroup> srcGroups = futures.get(step).get();
-                        // 收集该源贡献的所有 URL
-                        Set<String> urls = new HashSet<>();
-                        for (ChannelGroup g : srcGroups) {
-                            for (LiveChannel ch : g.getChannels()) {
-                                if (ch.getSourceUrls() != null) urls.addAll(ch.getSourceUrls());
+                        received += lineCount(srcGroups);
+                        if (lowMemory && template != null) srcGroups = template.matchingGroups(srcGroups);
+                        // 只有用户直接填写的地址可被自动移除，避免为数百个子仓保留整套 URL。
+                        if (tracked.contains(srcUrl)) {
+                            Set<String> urls = new HashSet<>();
+                            for (ChannelGroup g : srcGroups) {
+                                for (LiveChannel ch : g.getChannels()) {
+                                    if (ch.getSourceUrls() != null) urls.addAll(ch.getSourceUrls());
+                                }
                             }
+                            sourceUrlMap.put(srcUrl, urls);
                         }
-                        sourceUrlMap.put(srcUrl, urls);
                         mergeGroups(allGroups, groupIndex, srcGroups, srcUrl);
                         anyFetched = true;
                         fetchedOk.add(srcHash);
@@ -939,6 +960,12 @@ public class IptvApiService {
                 // 所有源都失败或结果为空（通常是断网）：按错误处理，交给上层回退本地缓存。
                 // 否则空结果会经 onSuccess 覆盖数据库缓存，且所有自定义源都会被记一次
                 // "未入选"，离线几次后被自动删除。
+                fetchSummary = "自定义 " + customUrls.size() + " · 多仓 " + multiRepoUrls.size()
+                        + " · 订阅 " + subscribeUrls.size() + (missingSubscription ? "（订阅异常）" : "")
+                        + " · 获取成功 " + fetchedOk.size() + "/" + totalSteps
+                        + " · 失败 " + (processed - fetchedOk.size())
+                        + (processed < totalSteps ? " · 内存不足，未拉取 " + (totalSteps - processed) : "")
+                        + "\n收到 " + received + " 条";
                 if (!anyFetched || allGroups.isEmpty()) {
                     throw new IOException("未获取到任何直播源，请检查网络或源地址");
                 }
@@ -951,7 +978,7 @@ public class IptvApiService {
                 // 网络正常时网络失败仍照旧计入（保留对失效域名的自动清理）。
                 if (!sawOffline && !isNetworkConnected()) sawOffline = true;
                 int networkFailures = netFailed.size() + timeoutFailed;
-                boolean degraded = sawOffline
+                boolean degraded = templateFailed || missingSubscription || processed < totalSteps || sawOffline
                         || (healthyProcessed > 0 && healthyNetFailed * 2 > healthyProcessed);
                 lastFetchDegraded = degraded;
                 if (degraded) {
@@ -967,10 +994,15 @@ public class IptvApiService {
                 // 更新"上次成功"集合：本轮处理过的源以本轮结果为准（失败即移出，避免一个永久失效的
                 // 旧源让之后每轮都被判为受损）；未处理到的（内存阀提前结束）保留原状态；
                 // 已不在源列表中的剔除，防止无限增长
-                saveHealthySources(healthyBefore, processedSet, fetchedOk, externalSet);
+                if (!degraded) saveHealthySources(healthyBefore, processedSet, fetchedOk, externalSet);
 
                 // 应用频道列表模板（过滤+排序+合并多源），否则仅按最大线路数裁剪
-                List<ChannelGroup> finalGroups = applyTemplateAndLimit(allGroups, callback, totalSteps);
+                if (callback != null) callback.onProgress(totalSteps, totalSteps, "正在整理频道...");
+                List<ChannelGroup> finalGroups = template == null ? allGroups : template.apply(allGroups, 0);
+                if (templateFailed) fetchSummary += " · 模板加载异常";
+                fetchSummary += " · 合并及模板后 " + lineCount(finalGroups);
+                groupIndex.clear();
+                if (finalGroups != allGroups) allGroups.clear();
 
                 // 应用频道去重策略（按 名称 / URL / 名称+URL）
                 int dedupMode = Hawk.get(HawkConfig.CHANNEL_DEDUP_MODE, HawkConfig.DEDUP_MODE_NAME);
@@ -999,13 +1031,15 @@ public class IptvApiService {
                     }
                 }
 
+                fetchSummary += " · 去重及协议/IP 过滤后 " + lineCount(finalGroups);
+                if (totalChannels == 0) throw new IOException("模板或协议过滤后没有可用频道");
                 // 更新连续未入选计数，并自动删除连续 N 次失败的自定义源。
                 // 仅用户原始填写、且未被展开为多仓/单仓的地址可被删除（见 rawCustomUrls）
-                updateSourceFailCounts(rawCustomUrls, customUrls, sourceUrlMap, finalUrls, externalSet,
+                if (!degraded) updateSourceFailCounts(rawCustomUrls, customUrls, sourceUrlMap, finalUrls, externalSet,
                         new HashSet<>(probedConfigUrls));
 
                 // 网络受损且结果被上层弃用时，ChannelManager 会把该时间复位，让下次启动重试
-                Hawk.put(HawkConfig.IPTV_LAST_UPDATE_TIME, System.currentTimeMillis());
+                Hawk.put(HawkConfig.IPTV_LAST_UPDATE_TIME, degraded ? 0L : System.currentTimeMillis());
 
                 if (callback != null) {
                     try {
@@ -1282,35 +1316,17 @@ public class IptvApiService {
         Timber.i("已为 %d 个频道自动生成台标 logo", filled);
     }
 
-    /**
-     * 应用频道列表模板与最大线路数限制。
-     * - 若启用模板：从模板地址拉取并按模板过滤/排序/合并多源（内部已应用线路数限制）
-     * - 否则：仅对每个频道按最大线路数裁剪
-     */
-    private List<ChannelGroup> applyTemplateAndLimit(List<ChannelGroup> groups, FetchCallback callback, int totalSteps) {
-        boolean templateEnabled = Hawk.get(HawkConfig.IPTV_TEMPLATE_ENABLED, true);
-        String templateUrl = Hawk.get(HawkConfig.IPTV_TEMPLATE_URL, "");
-
-        if (templateEnabled) {
-            try {
-                if (callback != null) callback.onProgress(totalSteps, totalSteps, "正在应用频道模板...");
-                String content = loadTemplateContent(templateUrl);
-                ChannelTemplate template = ChannelTemplate.parse(content);
-                if (!template.isEmpty()) {
-                    // 传0 表示不限制线路数：测速需要覆盖全部线路才能找出最佳，
-                    // “单频道最多线路”仅在展示阶段(rebuildDisplayGroups)生效。
-                    List<ChannelGroup> result = template.apply(groups, 0);
-                    Timber.i("已应用频道模板: %d 个分组", result.size());
-                    return result;
-                }
-                Timber.w("频道模板为空，忽略");
-            } catch (Exception e) {
-                Timber.w(e, "获取/应用频道模板失败，使用原始列表");
-            }
+    /** 全轮使用同一份模板。获取失败不将未过滤的结果误作完整模板库。 */
+    private ChannelTemplate loadActiveTemplate() {
+        if (!Hawk.get(HawkConfig.IPTV_TEMPLATE_ENABLED, true)) return null;
+        try {
+            ChannelTemplate template = ChannelTemplate.parse(loadTemplateContent(Hawk.get(HawkConfig.IPTV_TEMPLATE_URL, "")));
+            if (!template.isEmpty()) return template;
+        } catch (Exception e) {
+            Timber.w(e, "获取模板失败，优先保留已缓存的频道");
         }
-
-        // 不在此处按urlsLimit 裁剪：保留全部线路供测速使用
-        return groups;
+        templateFailed = true;
+        return null;
     }
 
     /**
@@ -1397,6 +1413,7 @@ public class IptvApiService {
                 List<String> expanded = expandTvBoxConfig(cfg, base, callback);
                 Set<String> seen = new LinkedHashSet<>(expanded);
                 urls.addAll(seen);
+                missingSubscription = urls.isEmpty();
                 Timber.i("订阅列表(多仓)展开完成: %d 个直播源", urls.size());
                 return urls;
             }
@@ -1415,9 +1432,11 @@ public class IptvApiService {
             content = null;
             // 行里可能是多仓 / 单仓链接：与自定义源一样先并发探测并展开，否则多仓只会得到 0 个频道
             urls.addAll(expandCustomSources(new ArrayList<>(lines), callback));
+            missingSubscription = urls.isEmpty();
             Timber.i("订阅列表加载完成: %d 行，展开后 %d 个源", lines.size(), urls.size());
         } catch (Throwable e) {
             // 兜住 Error（超大文件 OOM、畸形配置 StackOverflowError）：订阅列表失败只丢它自己
+            missingSubscription = true;
             Timber.w(e, "加载订阅列表失败");
         }
         return urls;
